@@ -1,21 +1,21 @@
 <script setup>
 import { ref, computed, watch, onUnmounted } from 'vue'
 import { useProjectStore } from '../../stores/projectStore'
-import { useAuthStore } from '../../stores/authStore'
-import { useSettingsStore } from '../../stores/settingsStore'
-import { getSyncEngine, syncStatus } from '../../services/sync-engine'
-import { hasToken } from '../../services/api'
-import { useNetworkStatus } from '../../composables/useNetworkStatus'
 import { useNotifications } from '../../composables/useNotifications'
 import BaseIcon from '../shared/BaseIcon.vue'
 import BaseTab from '../ui/BaseTab.vue'
 import BaseButton from '../ui/BaseButton.vue'
-import BaseStepper from '../ui/BaseStepper.vue'
 import VoiceProfileDisplay from '../shared/VoiceProfileDisplay.vue'
 import VoiceUploadModal from './VoiceUploadModal.vue'
 import AISettingsTab from './AISettingsTab.vue'
 import ActiveLearningPanel from '../eval/ActiveLearningPanel.vue'
 import { useActiveLearning } from '../../composables/useActiveLearning'
+import {
+  nimiSessionState,
+  syncAllDirtyProjectsToRuntime,
+  openNimiCenter,
+  isNimiConnectionRequiredError
+} from '../../services/nimi/nimiSession'
 
 const props = defineProps({
   show: Boolean,
@@ -44,39 +44,73 @@ watch(
 onUnmounted(() => document.removeEventListener('keydown', onKeydown))
 
 const projectStore = useProjectStore()
-const authStore = useAuthStore()
-const settingsStore = useSettingsStore()
-const { addToast, showConfirm } = useNotifications()
-const { pendingCount, refreshPendingCount } = useNetworkStatus({ pollMs: 10000 })
-const activeTab = ref('ai')
+const { addToast } = useNotifications()
+const activeTab = ref(props.initialTab || 'ai')
 const activeLearning = useActiveLearning()
 const showVoiceUpload = ref(false)
 const syncBusy = ref(false)
-/** @type {import('vue').Ref<number | null>} */
-const eligibleLocalCount = ref(null)
-const canServerSync = computed(() => hasToken() && !!authStore.user)
 
-async function refreshMigrationPreview() {
-  if (!canServerSync.value) {
-    eligibleLocalCount.value = null
-    return
-  }
-  try {
-    const engine = getSyncEngine()
-    await engine.init()
-    const { eligible } = await engine.countLocalRowsForSync()
-    eligibleLocalCount.value = eligible
-  } catch {
-    eligibleLocalCount.value = null
-  }
-}
-
-watch(
-  () => [props.show, activeTab.value, canServerSync.value],
-  ([visible, tab]) => {
-    if (visible && tab === 'sync') refreshMigrationPreview().catch(() => {})
-  }
+const isNimiConnected = computed(
+  () => nimiSessionState.mode === 'nimi' && nimiSessionState.connected
 )
+
+const storageStatus = computed(() => {
+  const s = nimiSessionState.syncState
+  if (nimiSessionState.mode !== 'nimi') {
+    return {
+      icon: 'hard-drive',
+      label: '本地访客草稿（未同步到 Nimi PC）',
+      tone: 'text-text-secondary',
+      spin: false
+    }
+  }
+  if (s === 'conflict' || nimiSessionState.activeConflicts.length > 0) {
+    return {
+      icon: 'alert-triangle',
+      label: 'Nimi 书库存在同步冲突（已保留双方修改）',
+      tone: 'text-danger',
+      spin: false
+    }
+  }
+  if (s === 'disconnected' || !nimiSessionState.connected) {
+    return {
+      icon: 'cloud-off',
+      label: '与 Nimi PC 已断开（未同步修改保留在本地）',
+      tone: 'text-warning',
+      spin: false
+    }
+  }
+  if (s === 'hydrating' || s === 'saving' || syncBusy.value) {
+    return {
+      icon: 'refresh-cw',
+      label: s === 'hydrating' ? '正在从 Nimi PC 载入书库…' : '正在同步到 Nimi PC…',
+      tone: 'text-text-secondary',
+      spin: true
+    }
+  }
+  if (s === 'dirty' || nimiSessionState.pendingDirtyProjectIds.length > 0) {
+    return {
+      icon: 'cloud-upload',
+      label: '已连接到 Nimi PC（有未同步本地修改）',
+      tone: 'text-warning',
+      spin: false
+    }
+  }
+  if (s === 'error') {
+    return {
+      icon: 'alert-circle',
+      label: '同步到 Nimi PC 失败，请重试',
+      tone: 'text-danger',
+      spin: false
+    }
+  }
+  return {
+    icon: 'check-circle',
+    label: '已连接到 Nimi PC 托管书库',
+    tone: 'text-success',
+    spin: false
+  }
+})
 
 function formatSyncTime(value) {
   if (!value) return 'Never'
@@ -86,76 +120,31 @@ function formatSyncTime(value) {
 }
 
 async function syncNow() {
-  if (!canServerSync.value) {
-    addToast('Sign in to a server account to sync across browsers.', 'warning')
-    return
-  }
+  if (syncBusy.value) return
   syncBusy.value = true
   try {
-    const engine = getSyncEngine()
-    await engine.init()
-    await engine.syncNow()
-    await refreshPendingCount()
-    await refreshMigrationPreview()
-    if (syncStatus.state === 'error' || syncStatus.lastError) {
-      addToast(syncStatus.lastError || 'Sync finished with errors.', 'warning')
-    } else {
-      addToast('Sync complete.', 'success')
+    const res = await syncAllDirtyProjectsToRuntime({
+      interactive: true,
+      feature: '同步书库到 Nimi PC'
+    })
+    if (res.conflicts.length > 0) {
+      addToast(`检测到 ${res.conflicts.length} 处同步冲突，请按提示选择保留版本。`, 'warning')
+    } else if (!nimiSessionState.guestImportPrompt.visible) {
+      addToast('已同步到 Nimi PC 托管书库。', 'success')
     }
   } catch (err) {
-    addToast(err?.message || 'Sync failed.', 'error')
+    if (isNimiConnectionRequiredError(err)) return
+    addToast(err?.message || '同步失败。', 'error')
   } finally {
     syncBusy.value = false
   }
 }
 
-async function migrateLocalData() {
-  if (!canServerSync.value) {
-    addToast('Sign in to a server account first.', 'warning')
-    return
-  }
-  const countHint =
-    eligibleLocalCount.value != null && eligibleLocalCount.value > 0
-      ? `About ${eligibleLocalCount.value} local record(s) appear eligible (never uploaded). `
-      : ''
-  const ok = await showConfirm(
-    'Queue local data for sync',
-    `${countHint}This will mark local synced-table records that were never uploaded as pending, then run sync. It does not change rows already synced or local-only tables (settings, caches, study data). Continue?`,
-    'Queue and sync',
-    'primary'
-  )
-  if (!ok) return
-
-  syncBusy.value = true
-  try {
-    const engine = getSyncEngine()
-    await engine.init()
-    const { queued } = await engine.queueLocalRowsForSync()
-    await engine.syncNow()
-    await refreshPendingCount()
-    await refreshMigrationPreview()
-    addToast(
-      queued > 0
-        ? `Queued ${queued} local record(s) and synced.`
-        : 'No unsynced local records found. Sync completed.',
-      'success'
-    )
-  } catch (err) {
-    addToast(err?.message || 'Migration sync failed.', 'error')
-  } finally {
-    syncBusy.value = false
-  }
-}
-
-// The daily word goal used to live here as a "Goals" tab holding one number
-// input — which made the modal collapse to almost nothing on open. It is stored
-// per project, so it moved to Project Settings > General, next to the rest of
-// that project's configuration and where the header's goal bar already leads.
 const tabOptions = [
-  { key: 'ai', label: 'AI Providers' },
+  { key: 'ai', label: 'AI Slots' },
   { key: 'eval', label: 'Evaluation' },
   { key: 'voice', label: 'Voice' },
-  { key: 'sync', label: 'Sync' },
+  { key: 'sync', label: 'Nimi Storage' },
   { key: 'privacy', label: 'Privacy' }
 ]
 
@@ -253,100 +242,79 @@ watch(
 
           <div v-if="activeTab === 'sync'" class="space-y-4">
             <div class="bg-bg-tertiary rounded-lg p-4 space-y-3">
-              <h3 class="text-sm font-medium text-text-primary">Cloud sync</h3>
+              <h3 class="text-sm font-medium text-text-primary">Nimi PC Managed Storage</h3>
               <p class="text-xs text-text-secondary leading-relaxed">
-                Sync project data across browsers with a server account. Your work stays on this
-                device first. Not end-to-end encrypted; simultaneous edits use last-writer-wins.
+                Formal books are persisted atomically to your authorized Nimi PC Runtime (<code
+                  >scope.client.storage</code
+                >
+                + <code>scope.client.assets</code> with <code>expectedSha256</code> conditional
+                manifest updates). Before connecting, drafts remain strictly isolated in your
+                browser's guest database (<code>versatile-guest</code>).
               </p>
-              <div v-if="!canServerSync" class="space-y-2 pt-1">
+              <div v-if="!isNimiConnected" class="space-y-2 pt-1">
                 <p class="text-xs text-warning">
-                  Local-only account — this device won't sync with others.
+                  本地访客草稿（未同步到 Nimi PC）— 连接你的 Nimi PC 以启用托管书库与 AI 模型。
                 </p>
-                <BaseButton variant="primary" size="sm" @click="emit('open-auth')">
-                  Sign in to sync
+                <BaseButton
+                  variant="primary"
+                  size="sm"
+                  @click="openNimiCenter({ section: 'account' })"
+                >
+                  Connect Nimi PC
                 </BaseButton>
               </div>
             </div>
 
-            <div class="bg-bg-tertiary rounded-lg p-4 space-y-2">
+            <div class="bg-bg-tertiary rounded-lg p-4 space-y-2.5">
               <div class="flex items-center justify-between gap-3">
                 <span class="text-xs text-text-secondary">Status</span>
-                <span class="text-xs text-text-primary font-medium capitalize">{{
-                  syncStatus.state || 'idle'
-                }}</span>
+                <span
+                  data-test="nimi-storage-status"
+                  class="inline-flex items-center gap-1.5 text-xs font-medium text-right"
+                  :class="storageStatus.tone"
+                >
+                  <BaseIcon
+                    :name="storageStatus.icon"
+                    :size="13"
+                    :class="{ 'animate-spin': storageStatus.spin }"
+                  />
+                  <span>{{ storageStatus.label }}</span>
+                </span>
               </div>
               <div class="flex items-center justify-between gap-3">
-                <span class="text-xs text-text-secondary">Last sync</span>
+                <span class="text-xs text-text-secondary">Last synced</span>
                 <span class="text-xs text-text-primary">{{
-                  formatSyncTime(syncStatus.lastSync)
+                  formatSyncTime(nimiSessionState.lastSyncedAt)
                 }}</span>
               </div>
               <div class="flex items-center justify-between gap-3">
-                <span class="text-xs text-text-secondary">Pending local changes</span>
-                <span class="text-xs text-text-primary tabular-nums">{{ pendingCount }}</span>
+                <span class="text-xs text-text-secondary">Pending dirty projects</span>
+                <span class="text-xs text-text-primary tabular-nums">{{
+                  nimiSessionState.pendingDirtyProjectIds.length
+                }}</span>
               </div>
-              <div v-if="canServerSync" class="flex items-center justify-between gap-3 pt-1">
-                <span class="text-xs text-text-secondary">Background push interval</span>
-                <BaseStepper
-                  :model-value="settingsStore.syncFlushIntervalSec"
-                  :min="10"
-                  :max="300"
-                  :step="10"
-                  suffix="s"
-                  size="sm"
-                  @update:model-value="settingsStore.setSyncFlushIntervalSec"
-                />
-              </div>
-              <p v-if="syncStatus.lastError" class="text-xs text-danger pt-1">
-                {{ syncStatus.lastError }}
-              </p>
-              <p v-if="syncStatus.failedTables?.length" class="text-xs text-warning">
-                Needs attention: {{ syncStatus.failedTables.join(', ') }}
+              <p v-if="nimiSessionState.syncError" class="text-xs text-danger pt-1">
+                {{ nimiSessionState.syncError }}
               </p>
             </div>
 
             <div class="bg-bg-tertiary rounded-lg p-4 space-y-3">
               <h3 class="text-sm font-medium text-text-primary">Actions</h3>
-              <p v-if="canServerSync" class="text-xs text-text-secondary">
-                Local records never uploaded (eligible to queue):
-                <span class="text-text-primary tabular-nums">{{ eligibleLocalCount ?? '—' }}</span>
-              </p>
               <div class="flex flex-wrap gap-2">
                 <BaseButton
                   variant="primary"
                   size="sm"
-                  :disabled="!canServerSync || syncBusy || syncStatus.state === 'syncing'"
+                  data-test="nimi-manual-sync"
+                  :disabled="syncBusy || nimiSessionState.syncState === 'saving'"
                   @click="syncNow"
                 >
-                  {{ syncBusy || syncStatus.state === 'syncing' ? 'Syncing...' : 'Sync now' }}
-                </BaseButton>
-                <BaseButton
-                  variant="secondary"
-                  size="sm"
-                  :disabled="!canServerSync || syncBusy || syncStatus.state === 'syncing'"
-                  @click="migrateLocalData"
-                >
                   {{
-                    eligibleLocalCount && eligibleLocalCount > 0
-                      ? `Queue ${eligibleLocalCount} local record(s)`
-                      : 'Queue unsynced local data'
+                    syncBusy || nimiSessionState.syncState === 'saving'
+                      ? '正在同步到 Nimi PC…'
+                      : '同步到 Nimi PC'
                   }}
                 </BaseButton>
-                <BaseButton
-                  v-if="canServerSync"
-                  variant="ghost"
-                  size="sm"
-                  :disabled="syncBusy || syncStatus.state === 'syncing'"
-                  @click="refreshMigrationPreview"
-                >
-                  Refresh
-                </BaseButton>
               </div>
-              <p class="text-xs text-text-secondary leading-relaxed">
-                "Queue unsynced local data" marks local records that were never uploaded as pending,
-                then runs sync. Use this after signing in on a device that already has local
-                projects. It does not upload local-only tables (settings, caches, study data, etc.).
-              </p>
             </div>
           </div>
 
@@ -354,57 +322,52 @@ watch(
             <div class="bg-bg-tertiary rounded-lg p-4 space-y-3">
               <h3 class="text-sm font-medium text-text-primary">Your Data, Your Control</h3>
               <p class="text-xs text-text-secondary leading-relaxed">
-                Versatile is designed so your novel never leaves your device except to the AI
-                provider you explicitly choose. Here's how your data is handled:
-              </p>
-            </div>
-
-            <div class="bg-bg-tertiary rounded-lg p-4 space-y-3">
-              <h3 class="text-sm font-medium text-text-primary">Local Storage (IndexedDB)</h3>
-              <p class="text-xs text-text-secondary leading-relaxed">
-                Your manuscripts, story bible, character profiles, scene graph, and all writing data
-                are stored entirely in your browser's IndexedDB database on your local machine. No
-                copy is sent to any server for storage.
-              </p>
-            </div>
-
-            <div class="bg-bg-tertiary rounded-lg p-4 space-y-3">
-              <h3 class="text-sm font-medium text-text-primary">AI Provider Data</h3>
-              <p class="text-xs text-text-secondary leading-relaxed">
-                When you generate prose, evaluate scenes, or use AI-assisted features, the relevant
-                context (scene text, prompts, character data) is sent to the AI provider you have
-                configured in the AI Providers tab. Your API keys are stored locally in your browser
-                — we never send them to our servers.
+                Versatile runs as a local-first Nimi App. You can draft, branch, and export
+                manuscripts completely offline in guest preview, or connect your Nimi PC Runtime for
+                managed library persistence and model execution.
               </p>
             </div>
 
             <div class="bg-bg-tertiary rounded-lg p-4 space-y-3">
               <h3 class="text-sm font-medium text-text-primary">
-                Backend &amp; Multi-Tenant Isolation
+                Isolated Working Storage (IndexedDB)
               </h3>
               <p class="text-xs text-text-secondary leading-relaxed">
-                If you use the optional backend sync, all data is isolated per organization using
-                row-level security. Every database query is scoped to your organization's ID,
-                enforced at both the API layer and the database level so no other user can access
-                your work.
+                Before connecting Nimi, drafts live in an isolated browser guest database
+                (<code>versatile-guest</code>) and are never silently merged into an authenticated
+                account. After connecting, Versatile switches to an account-isolated working replica
+                and asks explicitly before importing any existing guest drafts.
               </p>
             </div>
 
             <div class="bg-bg-tertiary rounded-lg p-4 space-y-3">
-              <h3 class="text-sm font-medium text-text-primary">Export &amp; Backup</h3>
+              <h3 class="text-sm font-medium text-text-primary">Nimi Center &amp; Model Slots</h3>
               <p class="text-xs text-text-secondary leading-relaxed">
-                You can export your entire project — manuscript, bible, and scene graph — as a
-                single JSON file at any time via the Editor menu. Restore it later on any device.
-                This gives you full portability and an offline backup you control.
+                When you trigger an AI action (prose writing, planning, review, or optional
+                embeddings), relevant scene context is routed through your Nimi PC Runtime according
+                to the model slots bound in Nimi Center. Versatile never stores provider API keys in
+                the browser or switches providers behind your back.
               </p>
             </div>
 
             <div class="bg-bg-tertiary rounded-lg p-4 space-y-3">
-              <h3 class="text-sm font-medium text-text-primary">Encryption</h3>
+              <h3 class="text-sm font-medium text-text-primary">
+                Nimi PC Managed Storage &amp; Account Isolation
+              </h3>
               <p class="text-xs text-text-secondary leading-relaxed">
-                IndexedDB storage is encrypted at rest by the browser's native encryption
-                mechanisms. Communication with AI providers and the backend API is encrypted via
-                TLS/HTTPS in transit.
+                Connected books, What-If branches, snapshots, and story knowledge are committed
+                atomically to your Nimi PC Runtime managed storage and assets per Nimi account. On
+                sign-out, session revocation, or account switch, the local private working database
+                and in-memory editor state are immediately purged.
+              </p>
+            </div>
+
+            <div class="bg-bg-tertiary rounded-lg p-4 space-y-3">
+              <h3 class="text-sm font-medium text-text-primary">Offline Export &amp; Backup</h3>
+              <p class="text-xs text-text-secondary leading-relaxed">
+                You can compile manuscripts directly in the browser to Markdown, Word (.docx), EPUB,
+                RTF, or PDF, or export a full project JSON backup at any time — even without
+                connecting Nimi.
               </p>
             </div>
           </div>

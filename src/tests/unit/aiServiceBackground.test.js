@@ -1,83 +1,15 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-
-// WHATIF-AND-IMPORT-PLAN.md step 3: background callers (book analysis) take
-// the provider slot without claiming foreground priority. Claiming it left a
-// 30 s marker after every call, which the same loop then waited out.
 import { setActivePinia, createPinia } from 'pinia'
 
-const mockSettingsStore = {
-  aiProvider: 'ollama',
-  ollamaModel: 'llama3',
-  featureModels: {},
-  aiProviderFallback: 'none',
-  aiFallbackChain: []
-}
+const mockExecuteTextTurn = vi.hoisted(() => vi.fn())
 
-vi.mock('@/stores/settingsStore', () => ({
-  useSettingsStore: () => mockSettingsStore
-}))
-
-vi.mock('@/config/ai', () => ({
-  PROVIDERS: {
-    OLLAMA: 'ollama',
-    OPENAI: 'openai',
-    ANTHROPIC: 'anthropic',
-    GEMINI: 'gemini',
-    GROQ: 'groq'
-  },
-  FEATURES: {
-    CONTENT: 'content',
-    STORY_GENERATION: 'story_generation',
-    WORLDBUILDING: 'worldbuilding'
-  },
-  PROVIDER_MODELS: { openai: ['gpt-4'], anthropic: ['claude-3-opus'] }
-}))
-
-vi.mock('@/config/storageKeys', () => ({ getApiKeyStorageKey: vi.fn(() => 'key_storage') }))
-vi.mock('@/services/ollamaService', () => ({ decrypt: vi.fn((s) => Promise.resolve(s)) }))
-
-const mockProviders = vi.hoisted(() => ({
-  ollama: {
-    generate: vi.fn(),
-    stream: vi.fn(),
-    generateStructured: vi.fn(),
-    testConnection: vi.fn(),
-    listModels: vi.fn()
+vi.mock('@/services/nimi/aiBridge', async (importOriginal) => {
+  const actual = await importOriginal()
+  return {
+    ...actual,
+    nimiExecuteTextTurn: mockExecuteTextTurn
   }
-}))
-
-vi.mock('@/services/providers/ollama', () => ({
-  generate: mockProviders.ollama.generate,
-  stream: mockProviders.ollama.stream,
-  generateStructured: mockProviders.ollama.generateStructured,
-  testConnection: mockProviders.ollama.testConnection,
-  listModels: mockProviders.ollama.listModels
-}))
-
-vi.mock('@/services/providers/openai', () => ({
-  generate: vi.fn(),
-  stream: vi.fn(),
-  generateStructured: vi.fn(),
-  testConnection: vi.fn()
-}))
-
-vi.mock('@/services/providers/anthropic', () => ({
-  generate: vi.fn(),
-  stream: vi.fn(),
-  testConnection: vi.fn()
-}))
-
-vi.mock('@/services/providers/gemini', () => ({
-  generate: vi.fn(),
-  stream: vi.fn(),
-  testConnection: vi.fn()
-}))
-
-vi.mock('@/services/providers/groq', () => ({
-  generate: vi.fn(),
-  stream: vi.fn(),
-  testConnection: vi.fn()
-}))
+})
 
 vi.mock('@/services/aiProviderBudget', () => ({
   providerBudget: { check: vi.fn(() => ({ allowed: true })), record: vi.fn() },
@@ -98,20 +30,25 @@ beforeEach(async () => {
   vi.clearAllMocks()
   resetForegroundWork()
   resetSemaphores()
-  localStorage.setItem('key_storage', 'fake-key')
-  mockProviders.ollama.generate.mockResolvedValue('ok')
+  mockExecuteTextTurn.mockResolvedValue({
+    text: 'ok',
+    slotId: 'writing',
+    finishReason: 'stop',
+    usage: null,
+    traceId: 'trace-bg'
+  })
   aiService = await import('@/services/aiService')
 })
 
 describe('background calls', () => {
-  it('a foreground call leaves the foreground marker behind it', async () => {
+  it('a foreground call leaves the foreground marker behind it on the Nimi gate', async () => {
     await aiService.aiGenerate('p', 's', { feature: 'content' })
-    expect(isForegroundBusy('ollama')).toBe(true)
+    expect(isForegroundBusy('nimi')).toBe(true)
   })
 
-  it('a background call takes the slot but leaves no marker', async () => {
+  it('a background call takes the slot but leaves no foreground marker', async () => {
     await aiService.aiGenerate('p', 's', { feature: 'content', background: true })
-    expect(mockProviders.ollama.generate).toHaveBeenCalledTimes(1)
-    expect(isForegroundBusy('ollama')).toBe(false)
+    expect(mockExecuteTextTurn).toHaveBeenCalledTimes(1)
+    expect(isForegroundBusy('nimi')).toBe(false)
   })
 })

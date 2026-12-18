@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { NIMI_CONNECTION_REQUIRED_REASON_CODE } from '@nimiplatform/app-shell'
 
 const toasts = ref<any[]>([])
 const activeConfirm = ref<any>(null)
@@ -24,6 +25,13 @@ const toastPosition = ref('bottom-center')
  * @returns {number} the toast id (dismiss with removeToast)
  */
 function addToast(message: any, type: any = 'info', duration: any = 3000, options: any = {}) {
+  if (
+    typeof message === 'string' &&
+    (message.includes(NIMI_CONNECTION_REQUIRED_REASON_CODE) ||
+      message.includes('Nimi Runtime connection required'))
+  ) {
+    return -1
+  }
   const id = toastIdCounter++
   const { action = null, position = null } = options
 

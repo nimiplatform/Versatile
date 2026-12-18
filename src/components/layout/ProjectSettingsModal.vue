@@ -1,8 +1,8 @@
 <script setup>
 import { ref, watch, computed, onBeforeUnmount } from 'vue'
 import { useProjectStore } from '../../stores/projectStore'
-import { useSettingsStore } from '../../stores/settingsStore'
 import { ollamaGenerate, ollamaEmbeddings, cosineSimilarity } from '../../services/ollamaService'
+import { nimiSessionState, getSlotState } from '../../services/nimi/nimiSession'
 import {
   getDailyGoal,
   setDailyGoal,
@@ -16,7 +16,6 @@ import {
 } from '../../services/openLibraryService'
 import ErrorBoundary from '../shared/ErrorBoundary.vue'
 import BaseIcon from '../shared/BaseIcon.vue'
-import BaseCheckbox from '../ui/BaseCheckbox.vue'
 import { useAsyncError } from '../../composables/useAsyncError'
 const { onAsyncError } = useAsyncError()
 
@@ -27,23 +26,21 @@ const props = defineProps({
 const emit = defineEmits(['close', 'open-ai-settings'])
 
 const projectStore = useProjectStore()
-const settingsStore = useSettingsStore()
 
 /**
- * Which model answers for this project, stated where people look for it.
- *
- * Provider choice is global — it belongs to this machine and its keys, not to
- * one story — so it is deliberately NOT editable here. But "am I running
- * locally?" is the first thing you want to know when opening a project's
- * settings, and having to remember it lives in a different modal is how a run
- * silently went to a provider the user had never configured. Read-only status
- * plus a way through: one source of truth, no second place to set it.
+ * Honest Nimi Center model-slot status summary for this project.
+ * Routing, credentials, and local/cloud policies live in Nimi Center rather than
+ * hardcoded per-app providers or local API keys.
  */
 const aiSummary = computed(() => {
-  if (settingsStore.localOnly) {
-    return `Local only — ${settingsStore.ollamaModel || 'Ollama'}`
+  if (!nimiSessionState.connected) {
+    return 'Nimi Center (not connected — writing & export stay available offline)'
   }
-  return `${settingsStore.aiProvider} (hosted)`
+  const writingSlot = getSlotState('writing')
+  if (writingSlot?.modelName) {
+    return `Nimi Runtime · writing slot (${writingSlot.modelName})`
+  }
+  return 'Nimi PC Runtime · managed via Nimi Center slots'
 })
 
 function openAiSettings() {
@@ -65,9 +62,6 @@ const activeTab = ref('general')
 // single input and left a dead end: the goal bar in the header opens THIS modal,
 // which had no goal in it.
 const localDailyGoal = ref(500)
-// Stored on the project row (`projectStore.cloudAuditOptIn`), not in browser
-// settings: consent is given for one book, from this device.
-const localCloudAuditOptIn = ref(false)
 // Optional metadata (local-first). `synopsis` remains `currentDescription` for compatibility.
 const localAuthorName = ref('')
 const localSubtitle = ref('')
@@ -120,7 +114,6 @@ watch(
       localPromptOverrides.value = { ...projectStore.promptOverrides }
       activeTab.value = 'general'
       localDailyGoal.value = projectStore.dailyGoal || 500
-      localCloudAuditOptIn.value = projectStore.cloudAuditOptIn === true
       coverPendingFile.value = null
       coverRemoved.value = false
       revokeCoverPreview()
@@ -421,7 +414,7 @@ async function handleSave() {
       language: localLanguage.value.trim(),
       series: localSeries.value.trim(),
       tags: tagsFromText(localTagsText.value),
-      cloudAuditOptIn: localCloudAuditOptIn.value
+      cloudAuditOptIn: false
     })
     await projectStore.savePromptOverrides(localPromptOverrides.value)
 
@@ -523,37 +516,27 @@ function handleOverlayClick(event) {
               v-if="activeTab === 'general'"
               class="flex-1 min-h-0 overflow-y-auto p-5 space-y-5"
             >
-              <!-- Where the AI for this project runs. Status, not a control. -->
+              <!-- Nimi Center model-slot summary. Status + quick link to AI Settings. -->
               <button
                 class="w-full flex items-center gap-2 px-3 py-2 text-left border border-border-subtle rounded-lg hover:bg-surface-hover transition-colors focus:outline-hidden focus:ring-1 focus:ring-accent"
                 @click="openAiSettings"
               >
                 <BaseIcon
-                  :name="settingsStore.localOnly ? 'hard-drive' : 'cloud'"
+                  :name="nimiSessionState.connected ? 'cpu' : 'hard-drive'"
                   :size="15"
                   class="text-accent shrink-0"
                 />
                 <span class="min-w-0 flex-1">
-                  <span class="block text-xs text-text-primary">AI provider · {{ aiSummary }}</span>
+                  <span class="block text-xs text-text-primary"
+                    >Nimi Model Slots · {{ aiSummary }}</span
+                  >
                   <span class="block text-2xs text-text-hint">
-                    Set for all projects — open AI settings to change it
+                    Model routing and local-only policy are managed in Nimi Center — open AI
+                    settings to view slots
                   </span>
                 </span>
                 <BaseIcon name="chevron-right" :size="14" class="text-text-hint shrink-0" />
               </button>
-
-              <!--
-                Consent is scoped to this book. The old global switch let a new
-                project inherit an earlier book's decision, so the control now
-                sits with the project it applies to.
-              -->
-              <div class="rounded-lg border border-border-subtle p-3">
-                <BaseCheckbox
-                  v-model="localCloudAuditOptIn"
-                  label="Allow background cloud audits for this book"
-                  description="Only used when cloud analysis is set to Cloud audit in AI settings. This book's scenes may then be sent to the selected provider for a second opinion. Stored per project — other books and other devices are unaffected."
-                />
-              </div>
 
               <div>
                 <label class="block text-sm font-medium text-text-primary mb-2">

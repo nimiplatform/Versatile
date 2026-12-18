@@ -25,10 +25,11 @@ function exportAsText(story: any) {
   const a = document.createElement('a')
   a.href = url
   a.download = `${sanitizeFilename(getTitle(story))}.txt`
+  a.style.display = 'none'
   document.body.appendChild(a)
   a.click()
   a.remove()
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 function exportAsMarkdown(story: any) {
@@ -46,10 +47,11 @@ function exportAsMarkdown(story: any) {
   const a = document.createElement('a')
   a.href = url
   a.download = `${sanitizeFilename(getTitle(story))}.md`
+  a.style.display = 'none'
   document.body.appendChild(a)
   a.click()
   a.remove()
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 async function copyToClipboard(story: any) {

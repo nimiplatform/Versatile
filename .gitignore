@@ -115,3 +115,7 @@ vite-dev.log
 
 # Python bytecode (tools/*)
 __pycache__/
+
+# Nimi hosted-web build output & local Vite dev cache
+dist-web/
+.vite/

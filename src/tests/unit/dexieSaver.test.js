@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import Dexie from 'dexie'
 import { DexieSaver } from '@/composables/generation/graph/dexieSaver'
-import { emptyCheckpoint } from '@langchain/langgraph-checkpoint'
+import { emptyCheckpoint } from '@langchain/langgraph/web'
 
 // A private Dexie instance with the same store string as schema v54, so this
 // suite does not depend on (or dirty) the app database.

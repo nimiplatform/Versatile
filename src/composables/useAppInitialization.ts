@@ -1,6 +1,4 @@
 import { ref } from 'vue'
-import { getOllamaEndpoint, DEFAULT_MODEL } from '../config/ollama'
-import { useSettingsStore } from '../stores/settingsStore'
 import { useProjectStore } from '../stores/projectStore'
 import { useSparkStore } from '../stores/sparkStore'
 import { usePolishStore } from '../stores/polishStore'
@@ -13,12 +11,13 @@ import { useStoryDocuments } from './useStoryDocuments'
 import { resume as resumeEmbeddingQueue } from '../services/embeddingQueue'
 import { markStale, pruneEmbeddingCache } from '../services/researchDb'
 import { resolveEmbeddingConfig } from '../services/embeddingConfig'
-import { EMBEDDING_DEFAULTS, EMBEDDING_VERSION } from '../config/ai'
+import { EMBEDDING_VERSION } from '../config/ai'
 import { useDigestBackfill } from './useDigestBackfill'
 import { backfillSceneContextV48 } from '../services/dbMetadata'
+import { getSlotState, isNimiConnected } from '../services/nimi/nimiSession'
+import { isNimiSlotReady } from '../services/nimi/aiBridge'
 
 export function useAppInitialization() {
-  const settingsStore = useSettingsStore()
   const projectStore = useProjectStore()
   const sparkStore = useSparkStore()
   const polishStore = usePolishStore()
@@ -33,98 +32,23 @@ export function useAppInitialization() {
   const embeddingModelMissing = ref('')
   const hasLoaded = ref(false)
 
-  // Embedding models can't generate prose. Ollama's /api/tags doesn't reliably
-  // distinguish them (family is model-specific — nomic-embed-text reports
-  // 'nomic-bert'), so match on name. Heuristic, but it beats silently adopting
-  // nomic-embed-text as the writer.
-  const EMBEDDING_MODEL_NAME = /embed/i
-
   /**
-   * Tag-tolerant match. /api/tags reports fully-qualified names
-   * ("nomic-embed-text:latest") while config stores the bare name
-   * ("nomic-embed-text"), so an exact compare reports an installed model as
-   * missing.
-   */
-  function isInstalled(names: any, wanted: any) {
-    if (!wanted) return true
-    return names.some((n: any) => n === wanted || n.split(':')[0] === wanted.split(':')[0])
-  }
-
-  /** How long the startup probe waits for Ollama before treating it as absent. */
-  const PROBE_TIMEOUT_MS = 5000
-
-  /**
-   * One request to `/api/tags` answers everything the banners need: whether
-   * Ollama is reachable, and which generation and embedding models are pulled.
-   *
-   * This used to be two requests in series — a reachability check, then an
-   * untimed model check — and the manuscript waited on both before loading.
-   * `initializeApp` now runs this alongside the project load; nothing here is
-   * needed to show the writer their text.
+   * Passive Nimi slot inspection — never probes localhost:11434 and NEVER triggers
+   * a Nimi login popup on page load. AI features remain accessible and gate on-demand
+   * via `requireNimiRuntime({ feature, slotId })`.
    */
   async function checkModelAvailability() {
-    try {
-      const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
-      let response: Response
-      try {
-        response = await fetch(`${getOllamaEndpoint()}/api/tags`, { signal: controller.signal })
-      } finally {
-        clearTimeout(timeout)
-      }
-      ollamaAvailable.value = response.ok
-      if (!response.ok) return
-      const data = await response.json()
-      const modelNames = data.models?.map((m: any) => m.name) || []
+    ollamaAvailable.value = true
+    modelNotFound.value = false
+    showModelBanner.value = false
+    adoptedModel.value = ''
 
-      // Check the EMBEDDING model before the generation model's early return.
-      //
-      // These fail differently, which is why the check has to be separate. A
-      // missing generation model breaks loudly — every call errors. A missing
-      // embedding model breaks SILENTLY: embeddings fail, semantic retrieval
-      // returns nothing, scenes are written without their retrieved context, and
-      // the prose is merely worse. Nothing surfaces. ollamaService has exported
-      // checkEmbeddingModelAvailable() for exactly this since it was written,
-      // and nothing ever called it.
-      const wantedEmbed = settingsStore.embeddingModel || EMBEDDING_DEFAULTS.model
-      embeddingModelMissing.value = isInstalled(modelNames, wantedEmbed) ? '' : wantedEmbed
-      if (embeddingModelMissing.value) {
-        console.warn(
-          `[useAppInitialization] Embedding model "${wantedEmbed}" is not installed. Semantic search and research retrieval will return nothing until it is pulled: ollama pull ${wantedEmbed}`
-        )
-      }
-
-      // Check the model generation actually calls (settingsStore.ollamaModel, via
-      // resolveFeatureConfig). config/ollama.js's getOllamaModel() reads a
-      // localStorage key nothing ever writes, so it always returned the constant
-      // default — the banner cleared for a model the user had not selected, and
-      // stayed silent when their real one was missing.
-      if (modelNames.includes(settingsStore.ollamaModel)) return
-
-      modelNotFound.value = true
-      showModelBanner.value = true
-
-      // The configured model isn't pulled, so every generation would fail with
-      // "model not found". A shipped default is only ever a guess about someone
-      // else's machine, so when the user has not chosen one, adopt whatever is
-      // actually installed. If they DID choose (value differs from the default),
-      // respect it — they may be midway through pulling it — and just warn.
-      if (settingsStore.ollamaModel !== DEFAULT_MODEL) return
-
-      const usable = modelNames.filter((n: any) => !EMBEDDING_MODEL_NAME.test(n)).sort()
-      if (!usable.length) return
-
-      const adopted = usable[0]
-      console.warn(
-        `[useAppInitialization] Default model "${DEFAULT_MODEL}" is not pulled; using "${adopted}" instead.`
-      )
-      settingsStore.setOllamaModel(adopted)
-      adoptedModel.value = adopted
-    } catch (e) {
-      // Unreachable, refused, or timed out: local AI is off, writing is not.
-      ollamaAvailable.value = false
-      console.warn('[useAppInitialization] Ollama probe failed:', (e as Error)?.message || e)
+    if (!isNimiConnected()) {
+      embeddingModelMissing.value = ''
+      return
     }
+    const embedSlot = getSlotState('embedding')
+    embeddingModelMissing.value = embedSlot && !isNimiSlotReady(embedSlot) ? 'embedding' : ''
   }
 
   async function initializeApp(projectId = null) {
@@ -195,9 +119,14 @@ export function useAppInitialization() {
     if (stale > 0) {
       console.info(`[resume] Marked ${stale} chunks stale (model/version change)`)
     }
-    const recovered = await resumeEmbeddingQueue(projectStore.currentProjectId)
-    if (recovered > 0) {
-      console.info(`[resume] Re-indexing ${recovered} unembedded chunks`)
+    // Passive background embedding queue: only run when Nimi Runtime is already
+    // connected AND the optional `embedding` slot is actually ready (never trigger a popup on load).
+    const embedSlot = getSlotState('embedding')
+    if (isNimiConnected() && isNimiSlotReady(embedSlot)) {
+      const recovered = await resumeEmbeddingQueue(projectStore.currentProjectId)
+      if (recovered > 0) {
+        console.info(`[resume] Re-indexing ${recovered} unembedded chunks`)
+      }
     }
 
     // pruneEmbeddingCache was written but never called from anywhere, so the

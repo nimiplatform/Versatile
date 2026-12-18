@@ -1,0 +1,65 @@
+schema_version: 2
+app_id: ai.nimi.apps.versatile
+profile: standalone
+manifest_role: submitted-input
+carriers:
+  - managed-web
+  - web
+locales:
+  en:
+    display_name: Versatile
+    summary: Fiction writing studio with What-If divergence branching, selective scene merge, snapshot rollback, and DOCX/EPUB compilation.
+  zh:
+    display_name: Versatile
+    summary: 支持假设分支改写、选择性场景合并、快照回滚与 DOCX/EPUB 编译的小说创作工作台。
+surface_tone: auto
+access_mode: guest-preview
+public_slug: versatile
+routing_mode: spa
+metadata:
+  icon: assets/icon.png
+app_access:
+  - runtime.consume
+storage_policy:
+  kind: nimi-mediated-default
+ai_slots:
+  - slot_id: writing
+    capability_contract: text.generate
+    label: Prose Writing
+    description: Drafts scenes, chapters, and What-If branch rewrites.
+    required: true
+  - slot_id: planning
+    capability_contract: text.generate
+    label: Planning & Structure
+    description: Plans outlines, What-If divergence impacts, summaries, and story bible extractions.
+    required: true
+  - slot_id: review
+    capability_contract: text.generate
+    label: Consistency & Review
+    description: Checks continuity, character whereabouts, contradictions, and editorial polish.
+    required: true
+  - slot_id: embedding
+    capability_contract: text.embed
+    label: Semantic Retrieval
+    description: Optional vector embeddings for research and story lookup; lexical search remains available when unconfigured.
+    required: false
+  - slot_id: decision
+    capability_contract: text.decide
+    label: Option Probability Judge
+    description: Optional choice-probability scoring for ambiguous character resolution and contradiction checks.
+    required: false
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build
+  test_command: pnpm run test:run
+local_development:
+  electron:
+    renderer_origin: http://127.0.0.1:5173
+  web:
+    origin: ''
+    redirect_uri: ''
+    client_id: ''
+    realm_environment_id: production
+    realm_url: https://realm.nimi.ai
+    official_web_url: https://nimi.ai
+    command: pnpm run dev:web-renderer

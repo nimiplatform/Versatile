@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 vi.mock('vue', () => ({
-  ref: (v) => ({ value: v })
+  ref: (v) => ({ value: v }),
+  reactive: (v) => v,
+  computed: (fn) => ({ value: fn() })
 }))
 
 describe('useContextCompactor', () => {

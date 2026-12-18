@@ -15,6 +15,7 @@ import { useWhatIfBranch } from '../../composables/useWhatIfBranch'
 import { useBranchStore } from '../../stores/branchStore'
 import { useProjectStore } from '../../stores/projectStore'
 import { stripHtmlBlock } from '../../utils/textUtils'
+import { isNimiConnectionRequiredError } from '../../services/nimi/nimiSession'
 
 const props = defineProps({ branchId: { type: [String, Number], required: true } })
 const emit = defineEmits(['closed'])
@@ -84,7 +85,9 @@ async function act(fn) {
   try {
     await fn()
   } catch (e) {
-    error.value = e?.message || String(e)
+    if (!isNimiConnectionRequiredError(e)) {
+      error.value = e?.message || String(e)
+    }
   }
   await load()
 }
@@ -99,6 +102,12 @@ const writeBranch = () =>
 const merge = () =>
   act(async () => {
     await w.merge(projectId.value, props.branchId, chosen.value)
+    const source = branch.value?.sourceBranchId
+    if (source != null) await branchStore.switchTo(projectId.value, source)
+  })
+const rollbackMerge = () =>
+  act(async () => {
+    await w.rollbackMerge(projectId.value, props.branchId)
     const source = branch.value?.sourceBranchId
     if (source != null) await branchStore.switchTo(projectId.value, source)
   })
@@ -384,6 +393,22 @@ const text = (html) => stripHtmlBlock(html || '')
             @click="merge"
           >
             Bring {{ chosen.length }} scene{{ chosen.length === 1 ? '' : 's' }} into the book
+          </BaseButton>
+        </div>
+        <div
+          v-else-if="status === 'merged' && branch?.whatIf?.lastMerge"
+          class="mt-3 flex justify-end"
+        >
+          <BaseButton
+            variant="secondary"
+            size="md"
+            icon="undo-2"
+            :loading="state.busy"
+            :disabled="state.busy"
+            data-test="rollback-merge"
+            @click="rollbackMerge"
+          >
+            Undo merge &amp; restore original scenes
           </BaseButton>
         </div>
       </BaseSection>

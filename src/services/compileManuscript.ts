@@ -384,10 +384,20 @@ export function triggerDownload(blob: Blob, filename: string): void {
   const a = document.createElement('a')
   a.href = url
   a.download = filename
-  document.body.appendChild(a)
+  a.style.display = 'none'
+  // Mount inside an active `[role="dialog"]` when open so modal focus-traps
+  // never cancel the synthetic anchor click (`e.preventDefault()`).
+  const host =
+    (document.activeElement instanceof Element
+      ? document.activeElement.closest('[role="dialog"]')
+      : null) ??
+    document.querySelector('[role="dialog"]') ??
+    document.body
+  host.appendChild(a)
   a.click()
   a.remove()
-  URL.revokeObjectURL(url)
+  // Defer revocation so Chromium finishes handing the blob URL to its download manager
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 export type CompileFormat = 'markdown' | 'docx' | 'epub' | 'pdf' | 'rtf'

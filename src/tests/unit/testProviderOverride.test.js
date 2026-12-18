@@ -1,28 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 
-vi.mock('@/services/ollamaService', () => ({
-  encrypt: vi.fn(async (s) => `enc:${s}`),
-  decrypt: vi.fn(async (s) => String(s).replace(/^enc:/, ''))
+vi.mock('@/services/aiService', () => ({
+  aiTestConnection: vi.fn(async () => true)
 }))
-
-vi.mock('@/config/ai', () => ({
-  PROVIDERS: { OLLAMA: 'ollama', OPENAI: 'openai', CLOUDFLARE: 'cloudflare' },
-  PROVIDER_DEFAULT: 'ollama',
-  FEATURE_DEFAULTS: {},
-  EMBEDDING_DEFAULTS: { provider: 'ollama', model: 'nomic-embed-text', threshold: 0.7 }
-}))
-
-vi.mock('@/services/aiService', () => ({ aiTestConnection: vi.fn(async () => true) }))
-vi.mock('@/config/ollama', () => ({
-  setOllamaEndpoint: vi.fn(),
-  DEFAULT_MODEL: 'qwen3:8b'
-}))
-vi.mock('@/config/storageKeys', () => ({
-  STORAGE_KEYS: { SETTINGS: 'versatile_settings', FEATURE_MODELS: 'FEATURE_MODELS' },
-  getApiKeyStorageKey: (p) => `versatile_api_key_${p}`
-}))
-vi.mock('@/services/api', () => ({ getAuthHeaders: () => ({}) }))
 
 const { aiTestConnection } = await import('@/services/aiService')
 const { useSettingsStore } = await import('@/stores/settingsStore')
@@ -33,36 +14,28 @@ beforeEach(() => {
   vi.clearAllMocks()
 })
 
-describe('testProviderConnection key override', () => {
-  it('tests the passed key instead of requiring a saved one', async () => {
+describe('testProviderConnection — Nimi Runtime managed credentials', () => {
+  it('verifies connection through Nimi Runtime without requiring client-side API keys', async () => {
     const store = useSettingsStore()
-    const result = await store.testProviderConnection('openai', 'sk-pasted')
+    const result = await store.testProviderConnection()
 
-    expect(aiTestConnection).toHaveBeenCalledWith('openai', 'sk-pasted', undefined)
-    expect(result).toEqual({ success: true, message: 'Connection successful' })
-  })
-
-  it('falls back to the stored key when the input is empty', async () => {
-    localStorage.setItem('versatile_api_key_openai', 'enc:sk-stored')
-    const store = useSettingsStore()
-    const result = await store.testProviderConnection('openai', '')
-
-    expect(aiTestConnection).toHaveBeenCalledWith('openai', 'sk-stored', undefined)
+    expect(aiTestConnection).toHaveBeenCalledTimes(1)
     expect(result.success).toBe(true)
   })
 
-  it('still reports missing when neither input nor stored key exists', async () => {
+  it('reports cleanly when Nimi Runtime is not connected', async () => {
+    aiTestConnection.mockResolvedValueOnce(false)
     const store = useSettingsStore()
-    const result = await store.testProviderConnection('openai', '')
+    const result = await store.testProviderConnection()
 
-    expect(aiTestConnection).not.toHaveBeenCalled()
-    expect(result).toEqual({ success: false, message: 'No API key configured' })
+    expect(result.success).toBe(false)
   })
 
-  it('passes the typed Cloudflare account id through', async () => {
+  it('never reads or passes direct provider API keys from localStorage', async () => {
+    localStorage.setItem('versatile_api_key_openai', 'enc:sk-ignored')
     const store = useSettingsStore()
-    await store.testProviderConnection('cloudflare', 'cf-token', 'acct-typed')
+    await store.testProviderConnection('openai', 'sk-ignored')
 
-    expect(aiTestConnection).toHaveBeenCalledWith('cloudflare', 'cf-token', 'acct-typed')
+    expect(aiTestConnection).toHaveBeenCalledWith()
   })
 })

@@ -1,60 +1,50 @@
-import { createRouter, createWebHistory } from 'vue-router'
-import { useAuthStore } from '../stores/authStore'
+import { createRouter, createWebHashHistory } from 'vue-router'
 
+/**
+ * Hash history guarantees deep links (`#/editor/1`) and page reloads work
+ * identically under Desktop `managed-web` fixed top-level entry AND Hosted Web.
+ *
+ * No second local login wall: in `guest-preview` mode the writing studio opens
+ * directly to `/workspace` or `/editor/:projectId`.
+ */
 const routes = [
   {
     path: '/login',
     name: 'login',
-    component: () => import('../views/LoginView.vue')
+    redirect: '/workspace'
   },
   {
     path: '/workspace',
     name: 'workspace',
-    component: () => import('../views/WorkspaceView.vue'),
-    meta: { requiresAuth: true }
+    component: () => import('../views/WorkspaceView.vue')
   },
   {
     path: '/org/manage',
     name: 'org-manage',
-    component: () => import('../views/ManageOrganizationView.vue'),
-    meta: { requiresAuth: true }
+    redirect: '/workspace'
   },
   {
     path: '/editor/:projectId',
     name: 'editor',
-    component: () => import('../views/EditorView.vue'),
-    meta: { requiresAuth: true }
+    component: () => import('../views/EditorView.vue')
   },
   {
-    // The supervised, local-only human-reference pilot. Kept out of the editor
-    // so a rater sees scene text and the frozen rubric, never critic output.
     path: '/study',
     name: 'human-review',
-    component: () => import('../views/HumanReviewView.vue'),
-    meta: { requiresAuth: true }
+    component: () => import('../views/HumanReviewView.vue')
   },
   {
-    // The root and anything unknown go to the workspace; the guard below
-    // sends a signed-out visitor on to the login page. Sending everyone to
-    // /login first bounced a signed-in writer who opened the bare URL.
     path: '/:pathMatch(.*)*',
     redirect: '/workspace'
   }
 ]
 
 const router = createRouter({
-  history: createWebHistory(),
+  history: createWebHashHistory(),
   routes
 })
 
-// Returns the redirect instead of calling `next()`, which vue-router 5
-// deprecates (VUE_ROUTER_R0025); `true` lets the navigation through.
-router.beforeEach((to) => {
-  const auth = useAuthStore()
-  if (to.meta.requiresAuth && !auth.isAuthenticated) return '/login'
-  // A signed-in writer has no use for the login page.
-  if (to.name === 'login' && auth.isAuthenticated) return '/workspace'
-  return true
-})
+// Returns `true` directly (no deprecated vue-router 5 `next()` callback).
+router.beforeEach(() => true)
 
 export default router

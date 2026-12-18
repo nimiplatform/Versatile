@@ -14,7 +14,6 @@ import PolishDrawer from '../components/polish/PolishDrawer.vue'
 import StoryBiblePanel from '../components/storybible/StoryBiblePanel.vue'
 import RevisePanel from '../components/revise/RevisePanel.vue'
 import BaseIcon from '../components/shared/BaseIcon.vue'
-import BaseAlert from '../components/ui/BaseAlert.vue'
 import StoryCanvas from '../components/manuscript/StoryCanvas.vue'
 import SubsectionOutline from '../components/manuscript/SubsectionOutline.vue'
 import ChapterManager from '../components/manuscript/ChapterManager.vue'
@@ -43,6 +42,7 @@ import { useProjectStore } from '../stores/projectStore'
 import { useManuscriptStore } from '../stores/manuscriptStore'
 import { useStoryBibleStore } from '../stores/storyBibleStore'
 import { useCharacterChatStore } from '../stores/characterChatStore'
+import { openNimiCenter } from '../services/nimi/nimiSession'
 
 const route = useRoute()
 const timer = useFlowSession()
@@ -63,12 +63,11 @@ const appShell = ref(null)
 const showSearchOverlay = ref(false)
 const showTemplatePicker = ref(false)
 const focusMode = ref(false)
-const embeddingBannerDismissed = ref(false)
 const consistencyNavigateTarget = ref(null)
 
 function onOpenAuthFromSettings() {
   showSettingsModal.value = false
-  showAuthModal.value = true
+  openNimiCenter({ section: 'account' })
 }
 
 provide('insertAtCursor', (text) => {
@@ -133,15 +132,7 @@ async function onDrop(event) {
   }
 }
 
-const {
-  ollamaAvailable,
-  modelNotFound,
-  showModelBanner,
-  adoptedModel,
-  embeddingModelMissing,
-  initializeApp,
-  checkModelAvailability
-} = useAppInitialization()
+const { ollamaAvailable, initializeApp, checkModelAvailability } = useAppInitialization()
 const {
   importStatus,
   showImportModal,
@@ -320,53 +311,6 @@ function onCharacterChatClose() {
 
 <template>
   <div class="h-dvh bg-manuscript relative">
-    <BaseAlert v-if="!ollamaAvailable" variant="warning" flush>
-      Ollama is not reachable at localhost:11434. AI features are disabled. Start your Ollama
-      container to enable them.
-    </BaseAlert>
-
-    <!-- Two distinct situations, two tones. If the app adopted an installed
-         model, that is information (it fixed itself); only when nothing usable
-         exists is it a warning. Collapsing both into one alarming banner made
-         the self-healing path look broken. -->
-    <BaseAlert
-      v-if="showModelBanner && modelNotFound && adoptedModel"
-      variant="info"
-      flush
-      dismissible
-      @dismiss="showModelBanner = false"
-    >
-      Default model isn't installed — using
-      <span class="font-mono text-text-primary">{{ adoptedModel }}</span> instead. You can change
-      this in Settings.
-    </BaseAlert>
-    <BaseAlert
-      v-else-if="showModelBanner && modelNotFound"
-      variant="warning"
-      flush
-      dismissible
-      @dismiss="showModelBanner = false"
-    >
-      AI model not found. Responses may fail — check your Ollama setup in Settings.
-    </BaseAlert>
-
-    <!-- A missing embedding model fails silently: writing still works, but
-         semantic retrieval returns nothing and scenes are written without their
-         research context. The only symptom is worse prose, which the user would
-         reasonably blame on the model. Say it out loud. -->
-    <BaseAlert
-      v-if="embeddingModelMissing && !embeddingBannerDismissed"
-      variant="info"
-      flush
-      dismissible
-      @dismiss="embeddingBannerDismissed = true"
-    >
-      Embedding model
-      <span class="font-mono text-text-primary">{{ embeddingModelMissing }}</span> isn't installed —
-      semantic search and research retrieval are off. Writing still works.
-      <span class="font-mono text-text-hint">ollama pull {{ embeddingModelMissing }}</span>
-    </BaseAlert>
-
     <AppShell
       ref="appShell"
       :focus-mode="focusMode"

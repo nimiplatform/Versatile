@@ -29,8 +29,17 @@ export function useExportImport() {
     const a = document.createElement('a')
     a.href = url
     a.download = `${projectStore.currentProjectName || 'project'}.versatile.json`
+    a.style.display = 'none'
+    const host =
+      (document.activeElement instanceof Element
+        ? document.activeElement.closest('[role="dialog"]')
+        : null) ??
+      document.querySelector('[role="dialog"]') ??
+      document.body
+    host.appendChild(a)
     a.click()
-    URL.revokeObjectURL(url)
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
     exportProgress.value = 100
     addToast('Project exported', 'success')
     setTimeout(() => resetExportProgress(), 2000)

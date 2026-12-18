@@ -35,8 +35,43 @@ export const useSnapshotStore = defineStore('snapshot', () => {
   async function restoreSnapshot(id: any, projectId: any) {
     const snapshot = await getSnapshot(id)
     if (!snapshot) return null
-    const { chapterId, content } = snapshot
-    await updateSubsection(chapterId, { content })
+    const { chapterId, content, knowledgeSnapshot } = snapshot
+
+    if (!knowledgeSnapshot) {
+      await updateSubsection(chapterId, { content })
+      await loadSnapshots(projectId, chapterId)
+      return snapshot
+    }
+
+    const { db } = await import('../services/db-core')
+    const { executeAtomicBranchMutation } = await import('../services/db-branches')
+
+    await executeAtomicBranchMutation(projectId, async () => {
+      await db.transaction('rw', [db.subsections, db.sceneDigests, db.entityStates], async () => {
+        const existing = await db.subsections.get(chapterId)
+        if (existing) {
+          await db.subsections.update(chapterId, {
+            content,
+            ...(knowledgeSnapshot?.subsectionMeta || {})
+          })
+        } else if (knowledgeSnapshot?.subsectionRow) {
+          await db.subsections.put(knowledgeSnapshot.subsectionRow)
+        }
+
+        await db.sceneDigests.where({ projectId, subsectionId: chapterId }).delete()
+        if (knowledgeSnapshot.sceneDigest) {
+          await db.sceneDigests.put(knowledgeSnapshot.sceneDigest)
+        }
+        await db.entityStates.where({ projectId, sceneId: String(chapterId) }).delete()
+        if (
+          Array.isArray(knowledgeSnapshot.entityStates) &&
+          knowledgeSnapshot.entityStates.length
+        ) {
+          await db.entityStates.bulkPut(knowledgeSnapshot.entityStates)
+        }
+      })
+    })
+
     await loadSnapshots(projectId, chapterId)
     return snapshot
   }

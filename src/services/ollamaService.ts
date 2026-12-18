@@ -20,12 +20,10 @@
  * it is lost on tab close, refresh, or navigation away.
  */
 
-import { getOllamaEndpoint } from '../config/ollama'
 import { aiGenerate, aiStream } from '../composables/useAiService'
 import { FEATURES } from '../config/ai'
 import { STORAGE_KEYS } from '../config/storageKeys'
 import Dexie from 'dexie'
-import { resolveRolePlacement } from '../config/roles'
 
 const LOG_PREFIX = '[OllamaService]'
 
@@ -141,24 +139,15 @@ export function hasPromptedForOpenAI(): boolean {
   return localStorage.getItem(STORAGE_KEYS.OPENAI_FALLBACK_PROMPTED) === 'true'
 }
 
-const CONNECTION_TEST_PROMPT = `Respond with 'OK' only. No other text.`
+import { getEmbedding as getNimiEmbedding } from './embeddingService'
+import { isNimiConnected, getSlotState } from './nimi/nimiSession'
+import { isNimiSlotReady } from './nimi/aiBridge'
 
 export async function testOllamaConnection(): Promise<{ success: boolean; message: string }> {
-  if (await hasOpenAIKey()) {
-    return { success: true, message: 'Using OpenAI' }
+  if (isNimiConnected()) {
+    return { success: true, message: 'Connected to Nimi PC Runtime' }
   }
-  try {
-    const response = await aiGenerate(CONNECTION_TEST_PROMPT, 'You are a helpful assistant.', {
-      feature: FEATURES.CONTENT
-    })
-    const trimmed = (response as string).trim().toUpperCase()
-    return { success: trimmed === 'OK', message: trimmed }
-  } catch {
-    if (hasPromptedForOpenAI()) {
-      return { success: false, message: 'Ollama unavailable. OpenAI not configured.' }
-    }
-    return { success: false, message: 'Connection failed' }
-  }
+  return { success: false, message: 'Not connected to Nimi PC Runtime' }
 }
 
 export function setPromptedForOpenAI() {
@@ -224,49 +213,17 @@ export function cosineSimilarity(a: number[], b: number[]): number {
 
 export async function ollamaEmbeddings(
   text: string,
-  model: string | null = null
+  _model: string | null = null
 ): Promise<number[] | null> {
   if (!text || text.trim().length === 0) {
     return null
   }
-
-  const embeddingModel = model || getEmbeddingModel()
-  const embedPlacement = resolveRolePlacement('embedding')
-  log('Generating embedding with model:', embeddingModel, 'text length:', text.length)
-
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), 30000)
-
   try {
-    const response = await fetch(`${getOllamaEndpoint()}/api/embed`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: embeddingModel,
-        input: text,
-        // Same placement as every other embed call (config/roles.ts `embedding`).
-        keep_alive: embedPlacement.keepAlive,
-        ...(embedPlacement.numGpu != null ? { options: { num_gpu: embedPlacement.numGpu } } : {})
-      }),
-      signal: controller.signal
-    })
-
-    clearTimeout(timeout)
-
-    if (!response.ok) {
-      const errorText = await response.text()
-      log('Ollama embeddings error:', response.status, errorText)
-      throw new Error(`Ollama embeddings error: ${response.status}`)
-    }
-
-    const data = await response.json()
-    const embedding = data.embeddings?.[0]
-    log('Embedding generated, dimensions:', embedding?.length || 0)
-    return embedding
+    const vec = await getNimiEmbedding(text, { silent: true })
+    return vec ? Array.from(vec) : null
   } catch (error) {
-    clearTimeout(timeout)
-    log('Ollama embeddings failed:', (error as Error).message)
-    throw error
+    log('Nimi embeddings failed:', (error as Error).message)
+    return null
   }
 }
 
@@ -298,33 +255,13 @@ export async function getEmbedding(
 }
 
 export async function getAvailableEmbeddingModels(): Promise<string[]> {
-  try {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 10000)
-    const response = await fetch(`${getOllamaEndpoint()}/api/tags`, { signal: controller.signal })
-    clearTimeout(timeout)
-    if (response.ok) {
-      const data = await response.json()
-      const allModels: string[] = data.models?.map((m: any) => m.name) || []
-      const embeddingModels = allModels.filter(
-        (m) => m.includes('embed') || m.includes('nomic') || m.includes('e5') || m.includes('bge')
-      )
-      return embeddingModels.length > 0 ? embeddingModels : allModels.slice(0, 5)
-    }
-    return []
-  } catch {
-    return []
-  }
+  const st = getSlotState('embedding')
+  return st?.modelName ? [st.modelName] : []
 }
 
-export async function checkEmbeddingModelAvailable(model: string | null = null): Promise<boolean> {
-  const modelToCheck = model || getEmbeddingModel()
-  try {
-    const testEmbedding = await ollamaEmbeddings('test', modelToCheck)
-    return testEmbedding !== null
-  } catch {
-    return false
-  }
+export async function checkEmbeddingModelAvailable(_model: string | null = null): Promise<boolean> {
+  if (!isNimiConnected()) return false
+  return isNimiSlotReady(getSlotState('embedding'))
 }
 
 export async function ollamaGenerate(prompt: string, systemPrompt: string): Promise<string> {
@@ -340,67 +277,28 @@ export async function ollamaStream(
 }
 
 export async function checkOllamaHealth(): Promise<{ online: boolean; message: string }> {
-  try {
-    const ok = await checkOllamaConnection()
-    if (!ok)
-      return {
-        online: false,
-        message: 'Ollama is not reachable. Make sure it is running on port 11434.'
-      }
-    return { online: true, message: 'Ollama is reachable.' }
-  } catch {
-    return {
-      online: false,
-      message: 'Ollama is not reachable. Make sure it is running on port 11434.'
-    }
+  const online = isNimiConnected()
+  return {
+    online,
+    message: online
+      ? 'Connected to Nimi PC Runtime.'
+      : 'Connect your Nimi PC in Nimi Center to enable AI features.'
   }
 }
 
 export async function checkOllamaConnection(): Promise<boolean> {
-  try {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 5000)
-
-    const response = await fetch(`${getOllamaEndpoint()}/api/tags`, {
-      signal: controller.signal
-    })
-
-    clearTimeout(timeout)
-    return response.ok
-  } catch {
-    return false
-  }
+  return isNimiConnected()
 }
 
-export async function checkOpenAIConnection(apiKey: string): Promise<boolean> {
-  try {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 10000)
-    const response = await fetch('https://api.openai.com/v1/models', {
-      headers: {
-        Authorization: `Bearer ${apiKey}`
-      },
-      signal: controller.signal
-    })
-    clearTimeout(timeout)
-    return response.ok
-  } catch {
-    return false
-  }
+export async function checkOpenAIConnection(_apiKey: string): Promise<boolean> {
+  return false
 }
 
 export async function getAvailableModels(): Promise<string[]> {
-  try {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 10000)
-    const response = await fetch(`${getOllamaEndpoint()}/api/tags`, { signal: controller.signal })
-    clearTimeout(timeout)
-    if (response.ok) {
-      const data = await response.json()
-      return data.models?.map((m: any) => m.name) || []
-    }
-    return []
-  } catch {
-    return []
+  const names = new Set<string>()
+  for (const id of ['writing', 'planning', 'review', 'embedding', 'decision'] as const) {
+    const st = getSlotState(id)
+    if (st?.modelName) names.add(st.modelName)
   }
+  return [...names]
 }

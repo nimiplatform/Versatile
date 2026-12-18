@@ -9,7 +9,15 @@ import { fileURLToPath } from 'url'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [
+    vue({
+      template: {
+        compilerOptions: {
+          isCustomElement: (tag) => tag.startsWith('nimi-')
+        }
+      }
+    })
+  ],
   test: {
     globals: true,
     environment: 'jsdom',

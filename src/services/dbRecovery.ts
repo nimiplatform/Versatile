@@ -1,7 +1,14 @@
 // Database Recovery Service
-// Use this if your IndexedDB data becomes corrupted or inaccessible
+// Use this if your local IndexedDB data becomes corrupted or inaccessible.
+// Strictly protects unbacked guest drafts and NEVER deletes durable Nimi Runtime storage.
 
-import { db, table } from './dbService'
+import {
+  db,
+  table,
+  getActiveDbName,
+  isRebuildableWorkingReplica,
+  hasUncommittedLocalChanges
+} from './db-core'
 import { trackError } from '../composables/useErrorTracker'
 
 /**
@@ -17,11 +24,7 @@ const CACHE_STORES = new Set([
 ])
 
 /**
- * Every store a backup covers, read from the live schema. These lists used to
- * be written out by hand and had fallen behind it: chapters and scenes
- * (`sections`, `subsections`), branches and every later table were missing,
- * so a recovery backup held no prose and restoring it -- which clears first --
- * deleted all of it.
+ * Every store a backup covers, read from the live schema.
  */
 export function backupStores(): string[] {
   return (db as unknown as { tables: Array<{ name: string }> }).tables
@@ -87,8 +90,7 @@ export async function exportAllData() {
 
 /**
  * Import data back into database. Only the stores the backup actually holds
- * are cleared and restored: a backup written before a store existed (every
- * older backup lacks chapters and scenes) must not wipe that store.
+ * are cleared and restored.
  */
 export async function importData(backupData: Record<string, any[]>) {
   const stores = backupStores().filter((s) => Array.isArray(backupData[s]))
@@ -107,18 +109,30 @@ export async function importData(backupData: Record<string, any[]>) {
 }
 
 /**
- * Force database version reset (use if migrations failed)
+ * Reset the local working database.
+ * - Always allowed for a clean, rebuildable Nimi Runtime working replica (`versatile-account-*`).
+ * - Refuses to silently destroy unbacked guest data (`versatile-guest`) or uncommitted working edits
+ *   unless the caller passes `{ allowUnbackedReset: true }` after explicit user confirmation.
+ * - NEVER touches durable Nimi Runtime managed storage.
  */
-export async function resetDatabaseVersion() {
-  try {
-    await db.close()
+export async function resetDatabaseVersion(options: { allowUnbackedReset?: boolean } = {}) {
+  const activeName = getActiveDbName()
+  const rebuildable = isRebuildableWorkingReplica(activeName) && !hasUncommittedLocalChanges()
 
-    // This will delete all data - warn user first!
-    const request = indexedDB.deleteDatabase('VersatileDB')
+  if (!rebuildable && !options.allowUnbackedReset) {
+    throw new Error(
+      `Refusing to reset unbacked local database "${activeName}" without explicit user confirmation or backup.`
+    )
+  }
+
+  try {
+    db.close()
+
+    const request = indexedDB.deleteDatabase(activeName)
 
     return new Promise<void>((resolve, reject) => {
       request.onsuccess = () => {
-        console.info('Database deleted successfully')
+        console.info(`Local database "${activeName}" deleted successfully`)
         resolve()
       }
       request.onerror = () => reject(request.error)
@@ -165,7 +179,6 @@ export async function getDatabaseSize() {
     for (const store of stores) {
       const count = await table(store).count()
       counts[store] = count
-      // Rough estimate: average 500 bytes per record
       totalSize += count * 500
     }
 

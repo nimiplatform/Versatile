@@ -10,6 +10,7 @@ import { renderExtractedVoiceGuide } from '../../composables/useStoryDocuments'
 import { addSnapshot } from '../../services/db-snapshots'
 import { proseToHtml } from '../../composables/generation/writing/liveDraft'
 import { stripHtmlBlock } from '../../utils/textUtils'
+import { isNimiConnectionRequiredError } from '../../services/nimi/nimiSession'
 import BaseIcon from '../shared/BaseIcon.vue'
 import BasePanelHeader from '../ui/BasePanelHeader.vue'
 import BaseSection from '../ui/BaseSection.vue'
@@ -135,7 +136,9 @@ async function handlePlanBranch() {
     // The open branch view reloads itself when the plan is saved.
     await branches.plan(projectId, branch.id)
   } catch (e) {
-    branchError.value = e?.message || 'The branch could not be created'
+    if (!isNimiConnectionRequiredError(e)) {
+      branchError.value = e?.message || 'The branch could not be created'
+    }
   }
 }
 

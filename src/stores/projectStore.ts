@@ -29,6 +29,11 @@ import { getSyncEngine } from '../services/sync-engine'
 import { useAuthStore } from './authStore'
 import { useManuscriptStore } from './manuscriptStore'
 import { DOCUMENT_PROMPTS } from '../config/documentPrompts'
+import {
+  markProjectDirty,
+  syncProjectToRuntime,
+  isNimiConnected
+} from '../services/nimi/nimiSession'
 
 export const useProjectStore = defineStore('project', () => {
   const currentProjectId = ref<any | null>(null)
@@ -279,6 +284,21 @@ export const useProjectStore = defineStore('project', () => {
     }
   }
 
+  let runtimeSyncTimer: ReturnType<typeof setTimeout> | null = null
+  function scheduleRuntimeSync(projectId: string | number | null) {
+    if (projectId == null) return
+    markProjectDirty(projectId)
+    if (!isNimiConnected()) return
+    if (runtimeSyncTimer) clearTimeout(runtimeSyncTimer)
+    runtimeSyncTimer = setTimeout(() => {
+      runtimeSyncTimer = null
+      if (!isNimiConnected()) return
+      void syncProjectToRuntime(projectId, { interactive: false }).catch((err) => {
+        console.warn('[projectStore] Background Runtime sync deferred:', err)
+      })
+    }, 1500)
+  }
+
   /**
    * Bookkeeping that follows any manuscript write — root, section or
    * subsection: the "Saved" mark, today's total for the goal bar and the
@@ -298,6 +318,7 @@ export const useProjectStore = defineStore('project', () => {
     await updateDailyWordCount(currentProjectId.value, total)
     await updateStreakAfterSave()
     autoSnapshot()
+    scheduleRuntimeSync(currentProjectId.value)
   }
 
   let wordCountTimer: any = null
@@ -407,6 +428,7 @@ export const useProjectStore = defineStore('project', () => {
 
     const id = await createProject(name, genre, description, ownerId, category, metadata)
     await loadProject(id)
+    scheduleRuntimeSync(id)
 
     try {
       await updateAuthorVoiceProfile({
@@ -474,6 +496,7 @@ export const useProjectStore = defineStore('project', () => {
         : []
     }
     if (data.cloudAuditOptIn !== undefined) cloudAuditOptIn.value = data.cloudAuditOptIn === true
+    scheduleRuntimeSync(currentProjectId.value)
   }
 
   /** Grant or withdraw this project's cloud-audit consent and persist it. */

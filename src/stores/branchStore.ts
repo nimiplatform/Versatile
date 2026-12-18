@@ -2,13 +2,12 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import {
   getBranches,
-  createBranch,
   updateBranch,
   deleteBranch,
   ensureMainBranch,
   adoptUnbranchedRows,
-  copyManuscriptToBranch
-} from '../services/dbService'
+  forkBranchAtomic
+} from '../services/db-branches'
 import { useLoading } from '../utils/useLoading'
 import { setDigestBranchScope } from '../services/db-digests'
 
@@ -127,9 +126,11 @@ export const useBranchStore = defineStore('branch', () => {
    */
   async function forkBranch(projectId: any, name: any, sourceBranchId: any = null, opts: any = {}) {
     const from = sourceBranchId || (await branchIdFor(projectId))
-    const branch = await createBranch(projectId, name, from, opts)
-    if (from) await copyManuscriptToBranch(projectId, from, branch.id)
-    branches.value.push(branch)
+    const { branch } = await forkBranchAtomic(projectId, name, from, {
+      description: opts.description,
+      status: opts.status
+    })
+    branches.value.push(branch as unknown as Branch)
     return branch
   }
 

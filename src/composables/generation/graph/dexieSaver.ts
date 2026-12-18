@@ -22,12 +22,13 @@ import type { RunnableConfig } from '@langchain/core/runnables'
 import {
   MemorySaver,
   type Checkpoint,
-  type CheckpointListOptions,
   type CheckpointMetadata,
-  type CheckpointTuple,
-  type PendingWrite
-} from '@langchain/langgraph-checkpoint'
+  type CheckpointTuple
+} from '@langchain/langgraph/web'
 import type { VersatileTable } from '../../../services/db-core'
+
+type CheckpointListOptions = Parameters<MemorySaver['list']>[1]
+type PendingWrite = Parameters<MemorySaver['putWrites']>[1][number]
 
 type StoredEntry = [Uint8Array, Uint8Array, string | undefined]
 type ThreadStorage = Record<string, Record<string, StoredEntry>>

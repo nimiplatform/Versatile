@@ -11,15 +11,12 @@ import Sparkline from '../components/workspace/Sparkline.vue'
 import BaseButton from '../components/ui/BaseButton.vue'
 import BaseIcon from '../components/shared/BaseIcon.vue'
 import EmptyState from '../components/shared/EmptyState.vue'
-import OrganizationSwitcher from '../components/org/OrganizationSwitcher.vue'
-import CreateOrganizationDialog from '../components/org/CreateOrganizationDialog.vue'
 import ImportNovelModal from '../components/import/ImportNovelModal.vue'
 import NewProjectDialog from '../components/layout/NewProjectDialog.vue'
+import { onNimiLibraryChange } from '../services/nimi/nimiSession'
 
 const router = useRouter()
 const auth = useAuthStore()
-
-const showCreateOrg = ref(false)
 
 const projects = ref([])
 const loading = ref(true)
@@ -27,8 +24,7 @@ const showCreate = ref(false)
 const showImportNovel = ref(false)
 const seedingSample = ref(false)
 const coverUrls = ref({})
-
-const localUser = auth.localUser || { displayName: 'User' }
+let stopLibraryListener = null
 
 function revokeCoverUrls() {
   for (const url of Object.values(coverUrls.value)) {
@@ -37,11 +33,11 @@ function revokeCoverUrls() {
   coverUrls.value = {}
 }
 
-onBeforeUnmount(revokeCoverUrls)
+onBeforeUnmount(() => {
+  revokeCoverUrls()
+  stopLibraryListener?.()
+})
 
-// Destructured so each ref is a top-level binding and auto-unwraps in the
-// template; reaching through `stats.x.value` works but silently renders a ref
-// object the moment a `.value` is forgotten.
 const {
   load: loadWritingStats,
   buildGrid,
@@ -56,47 +52,46 @@ const {
 
 const heatmapColumns = ref([])
 
+async function refreshProjects() {
+  loading.value = true
+  try {
+    // Single-user local/Nimi library: show every project in the currently isolated DB
+    // (`versatile-guest` or `versatile-account-<hash>`).
+    const raw = await getAllProjects()
+    revokeCoverUrls()
+    const nextCoverUrls = {}
+    projects.value = await Promise.all(
+      raw.map(async (p) => {
+        const [manuscript, cover] = await Promise.all([getManuscript(p.id), getProjectCover(p.id)])
+        const lastEdited =
+          [p.updatedAt, manuscript?.updatedAt].filter(Boolean).sort().at(-1) || p.updatedAt
+        const wordCount = typeof p.wordCount === 'number' ? p.wordCount : manuscript?.wordCount || 0
+        if (cover?.blob instanceof Blob) nextCoverUrls[p.id] = URL.createObjectURL(cover.blob)
+        return { ...p, wordCount, updatedAt: lastEdited }
+      })
+    )
+    coverUrls.value = nextCoverUrls
+
+    const startFrom = Object.fromEntries(
+      projects.value
+        .filter((p) => p.source === 'import' || typeof p.importedWords === 'number')
+        .map((p) => [String(p.id), typeof p.importedWords === 'number' ? p.importedWords : 'first'])
+    )
+    await loadWritingStats(
+      projects.value.map((p) => p.id),
+      startFrom
+    )
+    heatmapColumns.value = buildGrid(26)
+  } finally {
+    loading.value = false
+  }
+}
+
 onMounted(async () => {
-  const raw =
-    auth.localUser?.id != null ? await getAllProjects(auth.localUser.id) : await getAllProjects()
-  revokeCoverUrls()
-  const nextCoverUrls = {}
-  // Attach each project's real word count from its manuscript (the app's own
-  // authoritative per-project count — see projectStore).
-  projects.value = await Promise.all(
-    raw.map(async (p) => {
-      const [manuscript, cover] = await Promise.all([getManuscript(p.id), getProjectCover(p.id)])
-      // "Last edited" = most recent of the project row (metadata edits) and the
-      // manuscript (actual writing). ISO strings sort chronologically.
-      const lastEdited =
-        [p.updatedAt, manuscript?.updatedAt].filter(Boolean).sort().at(-1) || p.updatedAt
-      // The project row carries the whole-manuscript total (root + sections),
-      // written on every save. Projects predating that field fall back to the
-      // root document's count.
-      const wordCount = typeof p.wordCount === 'number' ? p.wordCount : manuscript?.wordCount || 0
-      if (cover?.blob instanceof Blob) nextCoverUrls[p.id] = URL.createObjectURL(cover.blob)
-      return { ...p, wordCount, updatedAt: lastEdited }
-    })
-  )
-  coverUrls.value = nextCoverUrls
-
-  // Writing history for the activity panel — one query over dailyGoals for all
-  // of this user's projects, after the list is known.
-  // A book that arrived written (an import, the sample) starts from what it
-  // arrived with; one imported before `importedWords` existed starts from its
-  // first recorded day.
-  const startFrom = Object.fromEntries(
-    projects.value
-      .filter((p) => p.source === 'import' || typeof p.importedWords === 'number')
-      .map((p) => [String(p.id), typeof p.importedWords === 'number' ? p.importedWords : 'first'])
-  )
-  await loadWritingStats(
-    projects.value.map((p) => p.id),
-    startFrom
-  )
-  heatmapColumns.value = buildGrid(26)
-
-  loading.value = false
+  await refreshProjects()
+  stopLibraryListener = onNimiLibraryChange(() => {
+    void refreshProjects()
+  })
 })
 
 function formatWords(count) {
@@ -108,11 +103,6 @@ function openProject(projectId) {
   router.push(`/editor/${projectId}`)
 }
 
-/**
- * A first run has nothing to open. The sample is four scenes of real prose
- * with a small bible, so every panel has something true to show before the
- * writer has typed a word; it is a normal project once created.
- */
 async function openSample() {
   seedingSample.value = true
   try {
@@ -122,43 +112,23 @@ async function openSample() {
     seedingSample.value = false
   }
 }
-
-async function handleLogout() {
-  await auth.logout()
-  router.push('/login')
-}
 </script>
 
 <template>
   <!-- Manuscript Mono · projects as a manuscript index: hairline-ruled rows, no glass/glow. -->
   <div class="min-h-dvh bg-manuscript text-text-primary overflow-y-auto">
     <header
-      class="h-14 border-b border-border-subtle flex items-center justify-between px-6 lg:px-8"
+      class="h-14 border-b border-border-subtle flex items-center justify-between gap-4 px-6 lg:px-8"
     >
-      <div class="flex items-center gap-6">
+      <div class="flex items-center gap-4">
         <span class="font-manuscript text-sm uppercase tracking-[0.2em] text-text-primary">
           Versatile
         </span>
-        <div v-if="auth.organizations.length > 0" class="hidden sm:block">
-          <OrganizationSwitcher @create-org="showCreateOrg = true" />
-        </div>
-        <!-- Organizations live on the server. A local session has none to
-             join and nowhere to create one, so the link is not shown to it. -->
-        <BaseButton
-          v-else-if="!auth.localUser"
-          variant="ghost"
-          size="sm"
-          custom-class="underline underline-offset-2"
-          @click="showCreateOrg = true"
-        >
-          Create organization
-        </BaseButton>
       </div>
-      <div class="flex items-center gap-4">
+      <div class="flex items-center gap-3">
         <span class="text-text-secondary text-xs hidden sm:inline">
-          {{ localUser.displayName }}
+          {{ auth.activeDisplayName }}
         </span>
-        <BaseButton variant="ghost" size="sm" @click="handleLogout"> Sign out </BaseButton>
       </div>
     </header>
 
@@ -190,8 +160,6 @@ async function handleLogout() {
         </div>
       </div>
 
-      <!-- Stats only once there is something to chart; a first run got a
-           panel that could only say it had nothing to say. -->
       <WritingStatsPanel
         v-if="!loading && projects.length > 0"
         class="mb-8"
@@ -301,7 +269,6 @@ async function handleLogout() {
                 <span aria-hidden="true" class="px-1">·</span>
                 {{ editedAgo(project.updatedAt) }}
               </span>
-              <!-- Growth glyph, not a chart: it answers "is this one moving?" -->
               <Sparkline :points="seriesFor(project.id)" />
             </span>
           </span>
@@ -310,8 +277,6 @@ async function handleLogout() {
     </main>
 
     <NewProjectDialog :show="showCreate" @close="showCreate = false" />
-
-    <CreateOrganizationDialog v-if="showCreateOrg" @close="showCreateOrg = false" />
     <ImportNovelModal :show="showImportNovel" @close="showImportNovel = false" />
   </div>
 </template>

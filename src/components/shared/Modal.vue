@@ -75,7 +75,9 @@ function openModal() {
       trap = createFocusTrap(panelEl.value, {
         initialFocus: pickInitialFocus,
         fallbackFocus: panelEl.value,
-        escapeDeactivates: false
+        escapeDeactivates: false,
+        allowOutsideClick: (e) =>
+          e.target instanceof HTMLAnchorElement && e.target.hasAttribute('download')
       })
       trap.activate()
     }

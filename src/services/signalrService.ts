@@ -1,80 +1,37 @@
-import * as signalR from '@microsoft/signalr'
+/**
+ * Standalone .NET SignalR generation hub is excluded in Nimi delivery;
+ * AI generation routes directly through Nimi Runtime (`scope.client.ai`).
+ */
+export const HubConnectionState = {
+  Disconnected: 'Disconnected'
+} as const
 
-const HUB_URL = '/hubs/generation'
-const TOKEN_KEY = 'versatile_api_token'
-
-let connection: signalR.HubConnection | null = null
-let connectionPromise: Promise<void> | null = null
-
-function getToken() {
-  return localStorage.getItem(TOKEN_KEY) || ''
+export function getHubUrl(): string {
+  return ''
 }
 
-export function getHubUrl() {
-  return HUB_URL
+export function getConnectionState(): string {
+  return HubConnectionState.Disconnected
 }
 
-export function getConnectionState() {
-  if (!connection) return signalR.HubConnectionState.Disconnected
-  return connection.state
+export async function ensureConnection(): Promise<never> {
+  throw new Error(
+    'Standalone generation server is disabled in Nimi mode; use Nimi Runtime AI slots.'
+  )
 }
 
-export async function ensureConnection() {
-  if (connection && connection.state === signalR.HubConnectionState.Connected) {
-    return connection
-  }
-
-  if (connectionPromise) {
-    await connectionPromise
-    return connection!
-  }
-
-  connection = new signalR.HubConnectionBuilder()
-    .withUrl(HUB_URL, {
-      accessTokenFactory: getToken
-    })
-    .withAutomaticReconnect([0, 2000, 5000, 10000, 30000])
-    .configureLogging(signalR.LogLevel.Warning)
-    .build()
-
-  connection.onreconnecting(() => {
-    connectionPromise = null
-  })
-
-  connection.onclose(() => {
-    connection = null
-    connectionPromise = null
-  })
-
-  connectionPromise = connection.start()
-  try {
-    await connectionPromise
-    connectionPromise = null
-    return connection
-  } catch (err) {
-    connection = null
-    connectionPromise = null
-    throw err
-  }
+export async function disconnect(): Promise<void> {
+  // No-op
 }
 
-export async function disconnect() {
-  if (connection) {
-    await connection.stop()
-    connection = null
-    connectionPromise = null
-  }
+export async function invoke(_method: string, ..._args: unknown[]): Promise<never> {
+  throw new Error('Standalone generation server is disabled in Nimi mode.')
 }
 
-export async function invoke(method: string, ...args: unknown[]) {
-  const conn = await ensureConnection()
-  return conn.invoke(method, ...args)
+export function on(_event: string, _handler: (...args: unknown[]) => void): void {
+  // No-op
 }
 
-export function on(event: string, handler: (...args: unknown[]) => void) {
-  if (connection) connection.on(event, handler)
-}
-
-export function off(event: string, handler: (...args: unknown[]) => void) {
-  if (connection) connection.off(event, handler)
+export function off(_event: string, _handler: (...args: unknown[]) => void): void {
+  // No-op
 }

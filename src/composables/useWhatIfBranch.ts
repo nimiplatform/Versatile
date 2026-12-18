@@ -22,11 +22,15 @@ import { reactive } from 'vue'
 import type { useStoryCritic } from './useStoryCritic'
 import type { Table } from 'dexie'
 import { db } from '../services/db-core'
-import { createBranch, updateBranch, copyManuscriptToBranch } from '../services/db-branches'
+import {
+  updateBranch,
+  forkBranchAtomic,
+  executeAtomicBranchMutation
+} from '../services/db-branches'
+import { isNimiConnectionRequiredError } from '../services/nimi/nimiSession'
 import { getProject } from '../services/db-projects'
 import { updateSubsection, deleteSubsection } from '../services/db-structure'
 import { getSceneDigest, deleteSceneDigest, deleteSceneEntityStates } from '../services/db-digests'
-import { addSnapshot } from '../services/db-snapshots'
 import { orderSections } from '../utils/sectionOrder'
 import { stripHtmlBlock, countWords } from '../utils/textUtils'
 import { aiGenerateJson } from './useAiService'
@@ -76,6 +80,24 @@ const tables = db as unknown as {
   subsections: Table<Row, Id>
 }
 
+export interface WhatIfMergeEntry {
+  sourceId: Id
+  branchSubsectionId: Id
+  action: 'keep' | 'revise' | 'drop'
+  snapshotId: Id | null
+  previousSubsection: Record<string, unknown> | null
+  previousDigest: Record<string, unknown> | null
+  previousEntityStates: Record<string, unknown>[]
+}
+
+export interface WhatIfMergeRecord {
+  mergedAt: string
+  sourceBranchId: Id | null
+  entries: WhatIfMergeEntry[]
+  previousChapterDigests: Record<string, unknown>[]
+  previousVolumeDigests: Record<string, unknown>[]
+}
+
 export interface WhatIfMeta {
   premise: string
   /** The scene the change happens in, in the source branch. */
@@ -84,6 +106,7 @@ export interface WhatIfMeta {
   divergenceId: Id
   status: 'forked' | 'planned' | 'writing' | 'written' | 'merged'
   plan?: WhatIfPlan
+  lastMerge?: WhatIfMergeRecord | null
   createdAt: string
 }
 
@@ -296,36 +319,52 @@ export function useWhatIfBranch() {
     try {
       return await fn()
     } catch (e) {
-      whatIfState.error = errMsg(e)
+      // Do not show a redundant red error banner when Nimi Center was opened by requireNimiRuntime.
+      if (!isNimiConnectionRequiredError(e)) {
+        whatIfState.error = errMsg(e)
+      }
       throw e
     } finally {
       Object.assign(whatIfState, { busy: false, phase: '', message: '' })
     }
   }
 
-  /** Copy the book into a new branch that diverges at `sourceSubsectionId`. */
+  /**
+   * Copy the book into a new branch that diverges at `sourceSubsectionId`
+   * in ONE atomic Dexie transaction (branch + prose + knowledge + metadata)
+   * and one atomic durable Runtime manifest commit (with rollback on failure).
+   */
   function fork(projectId: Id, sourceBranchId: Id, sourceSubsectionId: Id, premise: string) {
     return run('forking', 'Copying the book into a new branch', async () => {
       const text = premise.trim()
       if (!text) throw new Error('Say what changes first.')
       const words = text.split(/\s+/)
       const name = `What if: ${words.slice(0, 8).join(' ')}${words.length > 8 ? '…' : ''}`
-      const branch = (await createBranch(projectId, name, sourceBranchId, {
-        description: text,
-        status: 'divergent'
-      })) as Row
-      const maps = await copyManuscriptToBranch(projectId, sourceBranchId, branch.id)
-      const divergenceId = maps.subsections.get(sourceSubsectionId)
-      if (divergenceId == null) throw new Error('That scene is not in the branch being copied.')
-      const whatIf: WhatIfMeta = {
-        premise: text,
-        sourceDivergenceId: sourceSubsectionId,
-        divergenceId,
-        status: 'forked',
-        createdAt: new Date().toISOString()
-      }
-      await updateBranch(branch.id, { whatIf })
-      return { ...(branch as unknown as WhatIfBranch), whatIf }
+      const { branch } = await forkBranchAtomic<{ whatIf: WhatIfMeta }>(
+        projectId,
+        name,
+        sourceBranchId,
+        {
+          description: text,
+          status: 'divergent',
+          buildPatch: (maps) => {
+            const divergenceId = maps.subsections.get(sourceSubsectionId)
+            if (divergenceId == null) {
+              throw new Error('That scene is not in the branch being copied.')
+            }
+            return {
+              whatIf: {
+                premise: text,
+                sourceDivergenceId: sourceSubsectionId,
+                divergenceId,
+                status: 'forked',
+                createdAt: new Date().toISOString()
+              }
+            }
+          }
+        }
+      )
+      return branch as unknown as WhatIfBranch
     })
   }
 
@@ -818,34 +857,312 @@ export function useWhatIfBranch() {
   }
 
   /**
-   * Copy the chosen scenes back onto the scenes they came from. Every source
-   * scene is snapshotted first ("Before What If: ..."), so the history drawer
-   * can restore it; a dropped scene is removed from the book after its
-   * snapshot is taken.
+   * Copy the chosen scenes back onto the scenes they came from in ONE atomic
+   * Dexie transaction + durable Runtime commit (manifest swap only after all
+   * prose + knowledge + snapshot blobs succeed, with rollback on failure).
+   *
+   * Every source scene's prose AND story knowledge (digest + entityStates) is
+   * snapshotted first ("Before What If: ...") and recorded in `branch.whatIf.lastMerge`
+   * so `rollbackMerge` or the history drawer can restore both prose and character/knowledge state.
    */
   function merge(projectId: Id, branchId: Id, sourceIds?: Id[]) {
     return run('merging', 'Bringing the chosen scenes into the book', async () => {
       const b = await getBranchRow(branchId)
       const chosen = new Set((sourceIds || []).map(String))
       const rows = await compare(projectId, branchId)
-      let merged = 0
-      for (const r of rows) {
-        if (r.sourceId == null) continue
-        if (sourceIds && !chosen.has(String(r.sourceId))) continue
+      const selectedRows = rows.filter(
+        (r) => r.sourceId != null && (!sourceIds || chosen.has(String(r.sourceId)))
+      )
+      if (selectedRows.length === 0) return 0
+
+      return executeAtomicBranchMutation(projectId, async () => {
+        const now = new Date().toISOString()
         const label = `Before What If: ${b.whatIf.premise}`.slice(0, 120)
-        if (r.before) await addSnapshot(projectId, r.sourceId, r.before, label)
-        if (r.action === 'drop') {
-          await deleteSubsection(r.sourceId as string)
-        } else {
-          await updateSubsection(r.sourceId as string, {
-            content: r.after,
-            wordCount: countWords(stripHtmlBlock(r.after))
-          })
-        }
-        merged++
+        let merged = 0
+
+        await db.transaction(
+          'rw',
+          [
+            db.branches,
+            db.subsections,
+            db.snapshots,
+            db.sceneDigests,
+            db.entityStates,
+            db.chapterDigests,
+            db.volumeDigests
+          ],
+          async () => {
+            const sourceBranch =
+              b.sourceBranchId != null
+                ? ((await db.branches.get(b.sourceBranchId)) as Row | undefined)
+                : undefined
+            const sourceIsMain = sourceBranch?.name === 'main'
+            const isSourceRollup = (row: Record<string, unknown>) =>
+              row.branchId == null
+                ? sourceIsMain
+                : String(row.branchId) === String(b.sourceBranchId)
+
+            const [allChapterDigests, allVolumeDigests] = await Promise.all([
+              db.chapterDigests.where('projectId').equals(projectId).toArray(),
+              db.volumeDigests.where('projectId').equals(projectId).toArray()
+            ])
+            const previousChapterDigests = allChapterDigests
+              .filter(isSourceRollup)
+              .map((row: Record<string, unknown>) => JSON.parse(JSON.stringify(row)))
+            const previousVolumeDigests = allVolumeDigests
+              .filter(isSourceRollup)
+              .map((row: Record<string, unknown>) => JSON.parse(JSON.stringify(row)))
+
+            const entries: WhatIfMergeEntry[] = []
+
+            for (const r of selectedRows) {
+              const sourceId = r.sourceId as Id
+              const branchSubId = r.branchId as Id
+              const prevSub = (await db.subsections.get(sourceId)) as
+                Record<string, unknown> | undefined
+              const prevDigest = (await db.sceneDigests
+                .where({ projectId, subsectionId: sourceId })
+                .first()) as Record<string, unknown> | undefined
+              const prevStates = (await db.entityStates
+                .where({ projectId, sceneId: String(sourceId) })
+                .toArray()) as Record<string, unknown>[]
+
+              const knowledgeSnapshot = {
+                subsectionRow: prevSub ? JSON.parse(JSON.stringify(prevSub)) : null,
+                subsectionMeta: prevSub
+                  ? {
+                      wordCount: prevSub.wordCount,
+                      summary: prevSub.summary,
+                      contentStatus: prevSub.contentStatus,
+                      pov: prevSub.pov,
+                      location: prevSub.location,
+                      charactersPresent: prevSub.charactersPresent
+                    }
+                  : null,
+                sceneDigest: prevDigest ? JSON.parse(JSON.stringify(prevDigest)) : null,
+                entityStates: JSON.parse(JSON.stringify(prevStates))
+              }
+
+              let snapshotId: Id | null = null
+              if (r.before || prevSub) {
+                snapshotId = (await db.snapshots.add({
+                  projectId,
+                  chapterId: sourceId,
+                  content: r.before,
+                  label,
+                  timestamp: now,
+                  knowledgeSnapshot
+                })) as Id
+              }
+
+              entries.push({
+                sourceId,
+                branchSubsectionId: branchSubId,
+                action: r.action,
+                snapshotId,
+                previousSubsection: prevSub ? JSON.parse(JSON.stringify(prevSub)) : null,
+                previousDigest: prevDigest ? JSON.parse(JSON.stringify(prevDigest)) : null,
+                previousEntityStates: JSON.parse(JSON.stringify(prevStates))
+              })
+
+              // Apply prose AND branch scene knowledge atomically
+              await db.sceneDigests.where({ projectId, subsectionId: sourceId }).delete()
+              await db.entityStates.where({ projectId, sceneId: String(sourceId) }).delete()
+
+              if (r.action === 'drop') {
+                await db.subsections.delete(sourceId)
+              } else {
+                const branchSub = (await db.subsections.get(branchSubId)) as
+                  Record<string, unknown> | undefined
+                await db.subsections.update(sourceId, {
+                  content: r.after,
+                  wordCount: countWords(stripHtmlBlock(r.after)),
+                  ...(branchSub?.summary !== undefined ? { summary: branchSub.summary } : {}),
+                  updatedAt: now
+                })
+
+                const branchDigest = (await db.sceneDigests
+                  .where({ projectId, subsectionId: branchSubId })
+                  .first()) as Record<string, unknown> | undefined
+                if (branchDigest) {
+                  const restDigest = { ...branchDigest }
+                  delete restDigest.id
+                  await db.sceneDigests.add({
+                    ...restDigest,
+                    branchId: b.sourceBranchId,
+                    subsectionId: sourceId,
+                    updatedAt: now
+                  })
+                }
+
+                const branchStates = (await db.entityStates
+                  .where({ projectId, sceneId: String(branchSubId) })
+                  .toArray()) as Record<string, unknown>[]
+                if (branchStates.length > 0) {
+                  await db.entityStates.bulkAdd(
+                    branchStates.map((st) => {
+                      const restSt = { ...st }
+                      delete restSt.id
+                      return {
+                        ...restSt,
+                        branchId: b.sourceBranchId,
+                        sceneId: String(sourceId),
+                        updatedAt: now
+                      }
+                    })
+                  )
+                }
+              }
+
+              merged++
+            }
+
+            const lastMerge: WhatIfMergeRecord = {
+              mergedAt: now,
+              sourceBranchId: b.sourceBranchId,
+              entries,
+              previousChapterDigests,
+              previousVolumeDigests
+            }
+
+            await db.branches.update(branchId, {
+              whatIf: { ...b.whatIf, status: 'merged', lastMerge },
+              updatedAt: now
+            })
+          }
+        )
+
+        return merged
+      })
+    })
+  }
+
+  /**
+   * Atomically roll back the last selective merge of this What If branch:
+   * restores original prose, scene metadata (recreating dropped scenes),
+   * original scene digests, original character/entity states, and chapter/volume
+   * rollups in ONE atomic Dexie transaction + durable Runtime commit.
+   */
+  function rollbackMerge(projectId: Id, branchId: Id) {
+    return run('merging', 'Rolling back merged scenes and story knowledge', async () => {
+      const b = await getBranchRow(branchId)
+      const lastMerge = b.whatIf.lastMerge
+      if (!lastMerge || !Array.isArray(lastMerge.entries) || lastMerge.entries.length === 0) {
+        throw new Error('No merge record available to roll back.')
       }
-      await saveMeta(branchId, { status: 'merged' })
-      return merged
+
+      return executeAtomicBranchMutation(projectId, async () => {
+        const now = new Date().toISOString()
+
+        await db.transaction(
+          'rw',
+          [
+            db.branches,
+            db.subsections,
+            db.snapshots,
+            db.sceneDigests,
+            db.entityStates,
+            db.chapterDigests,
+            db.volumeDigests
+          ],
+          async () => {
+            for (const entry of lastMerge.entries) {
+              const sourceId = entry.sourceId
+
+              // Restore original subsection row (works for both modified and dropped scenes)
+              if (entry.previousSubsection) {
+                await db.subsections.put({
+                  ...entry.previousSubsection,
+                  updatedAt: now
+                })
+              }
+
+              // Restore original scene digest
+              await db.sceneDigests.where({ projectId, subsectionId: sourceId }).delete()
+              if (entry.previousDigest) {
+                const restDigest = { ...entry.previousDigest }
+                delete restDigest.id
+                await db.sceneDigests.add({
+                  ...restDigest,
+                  subsectionId: sourceId,
+                  updatedAt: now
+                })
+              }
+
+              // Restore original character / entity states for this scene
+              await db.entityStates.where({ projectId, sceneId: String(sourceId) }).delete()
+              if (entry.previousEntityStates.length > 0) {
+                await db.entityStates.bulkAdd(
+                  entry.previousEntityStates.map((st) => {
+                    const restSt = { ...st }
+                    delete restSt.id
+                    return {
+                      ...restSt,
+                      sceneId: String(sourceId),
+                      updatedAt: now
+                    }
+                  })
+                )
+              }
+            }
+
+            // Restore original chapter & volume rollups for the source branch
+            const sourceBranch =
+              lastMerge.sourceBranchId != null
+                ? ((await db.branches.get(lastMerge.sourceBranchId)) as Row | undefined)
+                : undefined
+            const sourceIsMain = sourceBranch?.name === 'main'
+            const isSourceRollup = (row: Record<string, unknown>) =>
+              row.branchId == null
+                ? sourceIsMain
+                : String(row.branchId) === String(lastMerge.sourceBranchId)
+
+            const currentChapters = await db.chapterDigests
+              .where('projectId')
+              .equals(projectId)
+              .toArray()
+            const chapterIdsToRemove = currentChapters.filter(isSourceRollup).map((r: Row) => r.id)
+            if (chapterIdsToRemove.length) await db.chapterDigests.bulkDelete(chapterIdsToRemove)
+            if (lastMerge.previousChapterDigests.length > 0) {
+              await db.chapterDigests.bulkAdd(
+                lastMerge.previousChapterDigests.map((row) => {
+                  const rest = { ...row }
+                  delete rest.id
+                  return rest
+                })
+              )
+            }
+
+            const currentVolumes = await db.volumeDigests
+              .where('projectId')
+              .equals(projectId)
+              .toArray()
+            const volumeIdsToRemove = currentVolumes.filter(isSourceRollup).map((r: Row) => r.id)
+            if (volumeIdsToRemove.length) await db.volumeDigests.bulkDelete(volumeIdsToRemove)
+            if (lastMerge.previousVolumeDigests.length > 0) {
+              await db.volumeDigests.bulkAdd(
+                lastMerge.previousVolumeDigests.map((row) => {
+                  const rest = { ...row }
+                  delete rest.id
+                  return rest
+                })
+              )
+            }
+
+            const nextWhatIf: WhatIfMeta = {
+              ...b.whatIf,
+              status: 'written',
+              lastMerge: null
+            }
+            await db.branches.update(branchId, {
+              whatIf: nextWhatIf,
+              updatedAt: now
+            })
+          }
+        )
+
+        return lastMerge.entries.length
+      })
     })
   }
 
@@ -867,6 +1184,7 @@ export function useWhatIfBranch() {
     recheck,
     compare,
     merge,
+    rollbackMerge,
     list,
     state: whatIfState
   }

@@ -907,7 +907,7 @@ onBeforeUnmount(() => {
               :spark-context="sparkContext"
               :spark-context-label="sparkContextLabel"
               :generate-label="
-                tChapter('chapter.generate') + (sparkContext ? ' with Spark context' : '')
+                sparkContext ? tChapter('chapter.generateWithSpark') : tChapter('chapter.generate')
               "
               :disabled="!hasSynopsis || chapterGenerator.phase.value !== 'idle'"
               :footnote="
@@ -967,11 +967,11 @@ onBeforeUnmount(() => {
             :run="chapterRun"
             :scene-eval="sceneEval"
             :save-status="saveStatus"
-            plan-label="Chapter"
+            :plan-label="tChapter('chapter.planLabel')"
             :failed-title="tChapter('chapter.failed')"
             test-prefix="chapter"
             :gate-report="chapterGenerator.chapterGateReport.value"
-            consistency-hint="Comparing character and location depictions across the chapter"
+            :consistency-hint="tChapter('chapter.consistencyHint')"
             :plan-context="planContext"
             @open-chapters="emit('openChapters')"
             @open-consistency="consistencyModalOpen = true"
@@ -998,10 +998,11 @@ onBeforeUnmount(() => {
               :spark-context-label="sparkContextLabel"
               :generate-label="
                 (mode === MODE_SCENE
-                  ? 'Generate scene'
+                  ? tChapter('chapter.generateScene')
                   : mode === MODE_CHAPTER
-                    ? 'Generate chapter'
-                    : 'Generate arc') + (sparkContext ? ' with Spark context' : '')
+                    ? tChapter('chapter.generate')
+                    : tChapter('chapter.generateArc')) +
+                (sparkContext ? tChapter('chapter.withSparkSuffix') : '')
               "
               :disabled="!hasSynopsis || volumeGenerator.phase.value !== 'idle'"
               :footnote="bibleFootnote"

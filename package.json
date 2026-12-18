@@ -2,13 +2,18 @@
   "name": "versatile",
   "version": "1.0.0",
   "license": "MIT",
+  "packageManager": "pnpm@10.34.9",
   "engines": {
     "node": ">=22.22"
   },
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "nimi-app dev --shell electron",
+    "dev:renderer": "vite --host 127.0.0.1 --port 5173 --strictPort",
+    "dev:web-renderer": "vite --host 127.0.0.1 --port 5173 --strictPort",
     "build": "vite build",
+    "build:web": "vite build --mode web-preview",
+    "build:web:release": "vite build --mode web-release",
     "analyze": "ANALYZE=true vite build",
     "preview": "vite preview",
     "test": "vitest",
@@ -52,14 +57,16 @@
     "storybook": "storybook dev -p 6006",
     "build-storybook": "storybook build",
     "chromatic": "npx chromatic --project-token=$CHROMATIC_PROJECT_TOKEN",
-    "docs:report": "python tools/report-to-md.py"
+    "docs:report": "python tools/report-to-md.py",
+    "dev:shell": "nimi-app dev",
+    "sync": "nimi-app sync",
+    "pack": "nimi-app pack"
   },
   "dependencies": {
     "@floating-ui/dom": "^1.8.0",
     "@fontsource-variable/geist": "^5.2.9",
     "@langchain/core": "^1.2.11",
     "@langchain/langgraph": "^1.4.15",
-    "@microsoft/signalr": "^10.0.11",
     "@tiptap/core": "^3.31.3",
     "@tiptap/extension-highlight": "^3.31.3",
     "@tiptap/pm": "^3.31.3",
@@ -86,7 +93,9 @@
     "vue": "^3.4.0",
     "vue-router": "^5.3.1",
     "vuedraggable": "^4.1.0",
-    "zod": "^3.25.76"
+    "zod": "^3.25.76",
+    "@nimiplatform/sdk": "^0.26.0",
+    "@nimiplatform/app-shell": "^0.26.0"
   },
   "lint-staged": {
     "*.{js,ts,vue,css}": "prettier --write",
@@ -124,11 +133,13 @@
     "rollup-plugin-visualizer": "^7.1.1",
     "storybook": "^10.6.1",
     "tailwindcss": "^4.3.3",
-    "vite": "^8.2.2",
+    "vite": "^8.4.2",
     "vite-node": "6.0.0",
-    "vite-plugin-compression": "^0.5.1",
     "vitest": "^5.0.3",
     "vitest-axe": "^0.1.0",
-    "vue-eslint-parser": "^10.4.1"
-  }
+    "vue-eslint-parser": "^10.4.1",
+    "@nimiplatform/app-tools": "^0.17.0",
+    "@nimiplatform/nimi-coding": "^0.7.1"
+  },
+  "private": true
 }

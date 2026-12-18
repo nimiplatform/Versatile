@@ -1,35 +1,46 @@
 <script setup>
-import { RouterView } from 'vue-router'
+import { onMounted, watch } from 'vue'
+import { RouterView, useRouter } from 'vue-router'
 import NotificationHost from './components/shared/NotificationHost.vue'
 import ActivityToast from './components/shared/ActivityToast.vue'
 import ActivityDrawer from './components/shared/ActivityDrawer.vue'
+import NimiGuestImportDialog from './components/nimi/NimiGuestImportDialog.vue'
+import { initNimiSession, nimiSessionState } from './services/nimi/nimiSession'
+
+const router = useRouter()
+
+onMounted(() => {
+  // Passive startup check only — never opens Nimi Center or triggers a login popup.
+  void initNimiSession()
+})
+
+// On sign-out, revocation, or account switch, `sessionEpoch` increments:
+// navigate away from any active `/editor/:projectId` so private ProseMirror/TipTap
+// state and open drawers are torn down immediately.
+watch(
+  () => nimiSessionState.sessionEpoch,
+  () => {
+    const currentPath = router.currentRoute.value?.path || ''
+    if (currentPath.startsWith('/editor')) {
+      void router.replace('/workspace')
+    }
+  }
+)
 </script>
 
 <template>
   <div class="h-dvh bg-manuscript">
     <!--
-      No route-level <Transition>, deliberately.
-
-      This used to be `<Transition name="route-fade" mode="out-in">`. `out-in`
-      holds the incoming view back until the outgoing view's CSS transition
-      finishes, which makes *navigating at all* conditional on a transition
-      completing. When one wedged — the outgoing view kept both
-      `route-fade-enter-from` and `route-fade-leave-active`, stuck at opacity 0 —
-      the next screen never mounted: the URL changed, the old page stayed, and
-      only a manual refresh recovered. A 280ms cross-fade between full app
-      screens is not worth making navigation depend on CSS.
-
-      Keyed by path so `/editor/1` → `/editor/2` remounts. Both share the route
-      name `editor`, and EditorView reads `route.params.projectId` only in
-      `onMounted`, so a name key left the manuscript on the previous project.
-      Path rather than fullPath, so a future query param does not discard a
-      loaded manuscript just to change a filter.
+      Keyed by `${sessionEpoch}:${route.path}` so `/editor/1` -> `/editor/2` AND
+      account switch / sign-out / revocation completely unmount and remount active views.
+      No route-level <Transition> (prevents stuck out-in navigation).
     -->
     <RouterView v-slot="{ Component, route }">
-      <component :is="Component" :key="route.path" />
+      <component :is="Component" :key="`${nimiSessionState.sessionEpoch}:${route.path}`" />
     </RouterView>
     <NotificationHost />
     <ActivityToast />
     <ActivityDrawer />
+    <NimiGuestImportDialog />
   </div>
 </template>

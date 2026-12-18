@@ -318,4 +318,71 @@ describe('CompileManuscript.vue', () => {
     vi.doUnmock('@/services/compileManuscript')
     vi.doUnmock('@/services/dbService')
   })
+
+  it('defers URL.revokeObjectURL so Chromium completes blob downloads', async () => {
+    vi.useFakeTimers()
+    const { triggerDownload } = await import('@/services/compileManuscript')
+    const origCreate = globalThis.URL?.createObjectURL
+    const origRevoke = globalThis.URL?.revokeObjectURL
+    const revokeSpy = vi.fn()
+    globalThis.URL.createObjectURL = vi.fn(() => 'blob:compile-test')
+    globalThis.URL.revokeObjectURL = revokeSpy
+    try {
+      triggerDownload(new Blob(['hello']), 'test.md')
+      // Must NOT revoke synchronously right after a.click()
+      expect(revokeSpy).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1000)
+      expect(revokeSpy).toHaveBeenCalledWith('blob:compile-test')
+    } finally {
+      globalThis.URL.createObjectURL = origCreate
+      globalThis.URL.revokeObjectURL = origRevoke
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not get cancelled by an active Modal focus-trap when downloading from inside a dialog', async () => {
+    const { createFocusTrap } = await import('focus-trap')
+    const { triggerDownload } = await import('@/services/compileManuscript')
+    const origCreate = globalThis.URL?.createObjectURL
+    const origRevoke = globalThis.URL?.revokeObjectURL
+    globalThis.URL.createObjectURL = vi.fn(() => 'blob:modal-download')
+    globalThis.URL.revokeObjectURL = vi.fn()
+
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'dialog')
+    dialog.tabIndex = -1
+    const btn = document.createElement('button')
+    btn.textContent = 'Export DOCX'
+    dialog.appendChild(btn)
+    document.body.appendChild(dialog)
+
+    const trap = createFocusTrap(dialog, {
+      initialFocus: btn,
+      fallbackFocus: dialog,
+      escapeDeactivates: false,
+      allowOutsideClick: (e) =>
+        e.target instanceof HTMLAnchorElement && e.target.hasAttribute('download'),
+      tabbableOptions: { displayCheck: 'none' }
+    })
+
+    const observed = []
+    const onDocClick = (e) => {
+      if (e.target instanceof HTMLAnchorElement && e.target.hasAttribute('download')) {
+        observed.push({ defaultPrevented: e.defaultPrevented, download: e.target.download })
+      }
+    }
+    document.addEventListener('click', onDocClick)
+
+    try {
+      trap.activate()
+      triggerDownload(new Blob(['docx-bytes']), 'Salt_Road.docx')
+      expect(observed).toEqual([{ defaultPrevented: false, download: 'Salt_Road.docx' }])
+    } finally {
+      document.removeEventListener('click', onDocClick)
+      trap.deactivate()
+      dialog.remove()
+      globalThis.URL.createObjectURL = origCreate
+      globalThis.URL.revokeObjectURL = origRevoke
+    }
+  })
 })

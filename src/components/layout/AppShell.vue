@@ -19,13 +19,13 @@ import RecapBanner from './RecapBanner.vue'
 import BookAnalysisBanner from '../import/BookAnalysisBanner.vue'
 import ContextStatusIndicator from './ContextStatusIndicator.vue'
 import GuardrailIndicator from '../../guardrails/reporting/components/GuardrailIndicator.vue'
-import NetworkStatusBadge from '../shared/NetworkStatusBadge.vue'
 import BranchSwitcher from '../workspace/BranchSwitcher.vue'
 import { STORAGE_KEYS } from '../../config/storageKeys'
 import { useLocalStorage } from '../../utils/useLocalStorage'
 import { useAuthStore } from '../../stores/authStore'
 import { useBranchStore } from '../../stores/branchStore'
 import { useTheme } from '../../composables/useTheme'
+import { openNimiCenter, nimiSessionState } from '../../services/nimi/nimiSession'
 
 const projectStore = useProjectStore()
 
@@ -102,16 +102,10 @@ const projectContextTitle = computed(() => {
   return author ? `${name} — ${author}` : name
 })
 const authTitle = computed(() => {
-  if (authStore.localUser) {
-    const name = authStore.localUser.displayName || authStore.localUser.username
-    return authStore.user
-      ? `${name} (local) · Server account connected`
-      : `${name} · Local account (Settings → Sync for cross-browser)`
+  if (nimiSessionState.mode === 'nimi') {
+    return `${nimiSessionState.displayName} · Nimi Center`
   }
-  if (authStore.user || authStore.isAuthenticated) {
-    return `Signed in as ${authStore.user?.username || 'user'} · Server account`
-  }
-  return 'Sign in to server account (sync across browsers)'
+  return '打开 Nimi Center（登录并连接 Nimi PC）'
 })
 
 const { isDark: isThemeDark, initTheme, toggleTheme } = useTheme()
@@ -175,6 +169,12 @@ const paletteActions = computed(() => [
     keywords: ['lookup', 'semantic', 'find', 'search', 'question']
   },
   { id: 'project-settings', label: 'Project settings', icon: 'settings' },
+  {
+    id: 'sync-settings',
+    label: 'Nimi Storage & Sync',
+    icon: 'hard-drive',
+    keywords: ['nimi', 'storage', 'sync', 'backup']
+  },
   { id: 'all-projects', label: 'All projects', icon: 'layout-grid', keywords: ['workspace'] }
 ])
 
@@ -198,6 +198,7 @@ const PALETTE_ACTIONS = {
   'project-settings': () => {
     showProjectSettings.value = true
   },
+  'sync-settings': () => emit('open-sync-settings'),
   'story-lookup': () => {
     showStoryLookup.value = true
   },
@@ -246,7 +247,7 @@ function markCoreLoop(mode) {
 }
 
 async function loadProjects() {
-  projects.value = await getAllProjects(authStore.localUser?.id || null)
+  projects.value = await getAllProjects()
 }
 
 /**
@@ -268,14 +269,7 @@ async function toggleProjectDropdown() {
 }
 
 function handleAuthClick() {
-  if (authStore.localUser) {
-    authStore.logout()
-    router.push('/login')
-  } else if (authStore.user) {
-    authStore.logout()
-  } else {
-    emit('open-auth')
-  }
+  openNimiCenter({ section: 'account' })
 }
 
 async function switchProject(projectId) {
@@ -620,7 +614,7 @@ watch(
           <BaseIcon name="search" :size="13" />
           <kbd class="font-ui text-xs">Ctrl K</kbd>
         </button>
-        <NetworkStatusBadge @activate="emit('open-sync-settings')" />
+        <nimi-model-pill slot-id="writing" class="hidden md:inline-flex" />
         <!-- Diagnostics and secondary exports leave the 48px row on phones;
              every one of them is still reachable from the palette or Settings. -->
         <ContextStatusIndicator class="hidden sm:flex" />
@@ -633,7 +627,7 @@ watch(
           <BaseIcon :name="isThemeDark ? 'sun' : 'moon'" :size="16" />
         </button>
         <span
-          v-if="projectStore.lastSaved"
+          v-if="projectStore.lastSaved && nimiSessionState.syncState === 'synced'"
           class="text-2xs text-text-hint flex items-center gap-1 mr-1"
         >
           <BaseIcon name="check" :size="9" class="text-success" />

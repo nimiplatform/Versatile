@@ -1,5 +1,6 @@
 import { ref, computed, type Ref } from 'vue'
 import { useNotifications } from './useNotifications'
+import { isNimiConnectionRequiredError } from '../services/nimi/nimiSession'
 
 /**
  * useErrorTracker — one place every subsystem reports failures to (M-7.2).
@@ -41,6 +42,10 @@ function normalizeError(err: any) {
 }
 
 function captureError(err: any, options: any = {}) {
+  // Never raise a redundant red error toast when requireNimiRuntime already opened Nimi Center.
+  if (isNimiConnectionRequiredError(err)) {
+    return null
+  }
   const { source = 'unknown', severity = 'error', context = null, notify = false } = options
   const normalized = normalizeError(err)
 

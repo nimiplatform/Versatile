@@ -1,61 +1,24 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 
-const mockSettingsStore = {
-  aiProvider: 'ollama',
-  ollamaModel: 'llama3',
-  featureModels: {},
-  aiProviderFallback: 'none'
-}
+const mockExecuteTextTurn = vi.hoisted(() => vi.fn())
+const mockIsNimiConnected = vi.hoisted(() => vi.fn(() => true))
 
-vi.mock('@/stores/settingsStore', () => ({
-  useSettingsStore: () => mockSettingsStore
-}))
+vi.mock('@/services/nimi/aiBridge', async (importOriginal) => {
+  const actual = await importOriginal()
+  return {
+    ...actual,
+    nimiExecuteTextTurn: mockExecuteTextTurn
+  }
+})
 
-vi.mock('@/config/ai', () => ({
-  PROVIDERS: {
-    OLLAMA: 'ollama',
-    OPENAI: 'openai',
-    ANTHROPIC: 'anthropic',
-    GEMINI: 'gemini',
-    GROQ: 'groq'
-  },
-  FEATURES: {
-    CONTENT: 'content',
-    STORY_GENERATION: 'story_generation',
-    WORLDBUILDING: 'worldbuilding'
-  },
-  PROVIDER_MODELS: { openai: ['gpt-4'], anthropic: ['claude-3-opus'] }
-}))
-
-vi.mock('@/config/storageKeys', () => ({ getApiKeyStorageKey: vi.fn(() => 'key_storage') }))
-vi.mock('@/services/ollamaService', () => ({ simpleDecrypt: vi.fn((s) => s) }))
-vi.mock('@/services/providers/ollama', () => ({
-  generate: vi.fn(),
-  stream: vi.fn(),
-  testConnection: vi.fn(),
-  listModels: vi.fn()
-}))
-vi.mock('@/services/providers/openai', () => ({
-  generate: vi.fn(),
-  stream: vi.fn(),
-  testConnection: vi.fn()
-}))
-vi.mock('@/services/providers/anthropic', () => ({
-  generate: vi.fn(),
-  stream: vi.fn(),
-  testConnection: vi.fn()
-}))
-vi.mock('@/services/providers/gemini', () => ({
-  generate: vi.fn(),
-  stream: vi.fn(),
-  testConnection: vi.fn()
-}))
-vi.mock('@/services/providers/groq', () => ({
-  generate: vi.fn(),
-  stream: vi.fn(),
-  testConnection: vi.fn()
-}))
+vi.mock('@/services/nimi/nimiSession', async (importOriginal) => {
+  const actual = await importOriginal()
+  return {
+    ...actual,
+    isNimiConnected: mockIsNimiConnected
+  }
+})
 
 vi.mock('@/services/aiProviderBudget', () => ({
   providerBudget: { check: vi.fn(() => ({ allowed: true })), record: vi.fn() },
@@ -70,52 +33,52 @@ vi.mock('@/services/aiProviderBudget', () => ({
 let aiService
 beforeEach(async () => {
   setActivePinia(createPinia())
-  vi.resetModules()
   vi.clearAllMocks()
-  mockSettingsStore.aiProvider = 'ollama'
-  mockSettingsStore.ollamaModel = 'llama3'
-  mockSettingsStore.featureModels = {}
-  mockSettingsStore.aiProviderFallback = 'none'
+  mockIsNimiConnected.mockReturnValue(true)
   aiService = await import('@/services/aiService')
 })
 
 describe('getConfiguredModel', () => {
-  it('returns ollamaModel when provider is Ollama', () => {
-    expect(aiService.getConfiguredModel('content')).toBe('llama3')
+  it('returns the deterministic Nimi slot id for writing tasks', () => {
+    expect(aiService.getConfiguredModel('content')).toBe('writing')
+    expect(aiService.getConfiguredModel('story_generation')).toBe('writing')
   })
 
-  it('returns first model from PROVIDER_MODELS when provider is non-Ollama', () => {
-    mockSettingsStore.aiProvider = 'openai'
-    expect(aiService.getConfiguredModel('content')).toBe('gpt-4')
-  })
-
-  it('returns null when provider is unknown', () => {
-    mockSettingsStore.aiProvider = 'unknown'
-    expect(aiService.getConfiguredModel('content')).toBeNull()
+  it('returns planning/review slots for planning and polish features', () => {
+    expect(aiService.getConfiguredModel('worldbuilding')).toBe('planning')
+    expect(aiService.getConfiguredModel('polish')).toBe('review')
   })
 })
 
 describe('getConfiguredProvider', () => {
-  it('returns the configured provider from settings', () => {
-    mockSettingsStore.aiProvider = 'anthropic'
-    expect(aiService.getConfiguredProvider('content')).toBe('anthropic')
-  })
-
-  it('returns feature override provider when set', () => {
-    mockSettingsStore.featureModels = { story_generation: { provider: 'openai', model: 'gpt-4' } }
-    expect(aiService.getConfiguredProvider('story_generation')).toBe('openai')
+  it('always routes through Nimi Runtime regardless of legacy provider strings', () => {
+    expect(aiService.getConfiguredProvider('content')).toBe('nimi')
+    expect(aiService.getConfiguredProvider('story_generation')).toBe('nimi')
   })
 })
 
 describe('aiGenerate', () => {
-  it('throws for unknown provider', async () => {
-    mockSettingsStore.aiProvider = 'nonexistent'
-    await expect(aiService.aiGenerate('prompt', 'system')).rejects.toThrow('Unknown provider')
+  it('executes text turns through Nimi Runtime aiBridge', async () => {
+    mockExecuteTextTurn.mockResolvedValueOnce({
+      text: 'Hello from Nimi',
+      slotId: 'writing',
+      finishReason: 'stop',
+      usage: { promptTokens: 5, completionTokens: 3, totalTokens: 8 },
+      traceId: 'trace-1'
+    })
+
+    const out = await aiService.aiGenerate('prompt', 'system', { feature: 'content' })
+    expect(out).toBe('Hello from Nimi')
+    expect(mockExecuteTextTurn).toHaveBeenCalledTimes(1)
   })
 })
 
 describe('aiTestConnection', () => {
-  it('throws for unknown provider', async () => {
-    await expect(aiService.aiTestConnection('unknown', 'key')).rejects.toThrow('Unknown provider')
+  it('reflects active Nimi Runtime connection state', async () => {
+    mockIsNimiConnected.mockReturnValue(true)
+    await expect(aiService.aiTestConnection()).resolves.toBe(true)
+
+    mockIsNimiConnected.mockReturnValue(false)
+    await expect(aiService.aiTestConnection()).resolves.toBe(false)
   })
 })

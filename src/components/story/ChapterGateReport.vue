@@ -43,9 +43,13 @@ const warnings = computed(() => props.report?.findings?.filter((f) => f.severity
     </div>
 
     <p class="text-2xs text-text-hint font-ui tabular-nums">
-      {{ report.metrics.sceneCount }} {{ report.metrics.sceneCount === 1 ? 'scene' : 'scenes' }} ·
-      {{ report.metrics.uniqueWords.toLocaleString() }} unique words ·
-      {{ Math.round(report.metrics.wordRatio * 100) }}% of target
+      {{
+        t('chapter.gateMetrics', {
+          scenes: report.metrics.sceneCount,
+          words: report.metrics.uniqueWords.toLocaleString(),
+          percent: Math.round(report.metrics.wordRatio * 100)
+        })
+      }}
     </p>
 
     <ul v-if="blocking.length" class="space-y-1">

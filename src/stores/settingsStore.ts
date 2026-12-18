@@ -1,14 +1,17 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { encrypt, decrypt } from '../services/ollamaService'
-import { getAuthHeaders } from '../services/api'
-import { PROVIDERS, PROVIDER_DEFAULT, FEATURE_DEFAULTS, EMBEDDING_DEFAULTS } from '../config/ai'
+import {
+  encrypt,
+  decrypt,
+  testOllamaConnection as testNimiRuntimeConnection
+} from '../services/ollamaService'
+import { PROVIDER_DEFAULT, FEATURE_DEFAULTS, EMBEDDING_DEFAULTS } from '../config/ai'
 import { aiTestConnection } from '../services/aiService'
 import {
   setOllamaEndpoint as setOllamaConfigEndpoint,
   DEFAULT_MODEL as DEFAULT_OLLAMA_MODEL
 } from '../config/ollama'
-import { STORAGE_KEYS, getApiKeyStorageKey } from '../config/storageKeys'
+import { STORAGE_KEYS } from '../config/storageKeys'
 import { useLocalStorage } from '../utils/useLocalStorage'
 
 const DEFAULT_SETTINGS = {
@@ -282,62 +285,13 @@ export const useSettingsStore = defineStore('settings', () => {
     saveSettings()
   }
 
-  async function getStoredApiKey(provider: any) {
-    // Try backend first (legacy: backend used to return { key }).
-    // Since Phase 0 hardening it returns { configured, hint } only —
-    // the plaintext secret never leaves the server. Fall through to local copy.
-    try {
-      const headers = getAuthHeaders()
-      if (headers.Authorization) {
-        const res = await fetch('/api/apikeys/' + provider, { headers })
-        if (res.ok) {
-          const data = await res.json()
-          if (data.key) return data.key
-          // New masked shape { configured, hint }: secret stays server-side —
-          // fall through to the local copy for the browser-direct path.
-        }
-      }
-    } catch {
-      // fall through
-    }
-
-    const encrypted = localStorage.getItem(getApiKeyStorageKey(provider))
-    if (!encrypted) return ''
-    try {
-      return await decrypt(encrypted)
-    } catch {
-      return ''
-    }
+  async function getStoredApiKey(_provider: any) {
+    // Nimi PC Runtime owns model credentials; Versatile never stores or fetches direct API keys.
+    return ''
   }
 
-  async function setStoredApiKey(provider: any, key: any) {
-    const encrypted = key ? await encrypt(key) : ''
-    if (key) {
-      localStorage.setItem(getApiKeyStorageKey(provider), encrypted)
-    } else {
-      localStorage.removeItem(getApiKeyStorageKey(provider))
-    }
-
-    // Sync to backend if authenticated
-    try {
-      const headers = getAuthHeaders()
-      if (headers.Authorization) {
-        if (key) {
-          await fetch('/api/apikeys/' + provider, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json', ...headers },
-            body: JSON.stringify({ key })
-          })
-        } else {
-          await fetch('/api/apikeys/' + provider, {
-            method: 'DELETE',
-            headers
-          })
-        }
-      }
-    } catch {
-      // silently fail — localStorage is the fallback
-    }
+  async function setStoredApiKey(_provider: any, _key: any) {
+    // No-op in Nimi delivery: model credentials live in Nimi Center / Runtime.
   }
 
   function setEmbeddingProvider(provider: any) {
@@ -395,51 +349,18 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function testOllamaConnection() {
-    try {
-      const response = await fetch(`${ollamaEndpoint.value}/api/tags`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' }
-      })
-      if (response.ok) {
-        return { success: true, message: 'Connection successful' }
-      }
-      return { success: false, message: `Server returned ${response.status}` }
-    } catch (err) {
-      return { success: false, message: (err as any).message }
-    }
+    return await testNimiRuntimeConnection()
   }
 
-  // Tests exactly what the caller passes: the Settings tab hands over the
-  // currently typed input so Test verifies the pasted value, not the last
-  // saved one. Empty override falls back to the stored key. Nothing here
-  // saves — saving stays exclusively in setStoredApiKey/saveAllSettings.
   async function testProviderConnection(
-    provider: any,
-    keyOverride?: string,
-    accountIdOverride?: string
+    _provider: any,
+    _keyOverride?: string,
+    _accountIdOverride?: string
   ) {
-    if (provider === PROVIDERS.OLLAMA) {
-      return await testOllamaConnection()
-    }
-    const key = keyOverride?.trim() || (await getStoredApiKey(provider))
-    if (!key) {
-      return { success: false, message: 'No API key configured' }
-    }
-    const accountId =
-      provider === PROVIDERS.CLOUDFLARE
-        ? accountIdOverride?.trim() || cloudflareAccountId.value
-        : undefined
-    if (provider === PROVIDERS.CLOUDFLARE && !accountId) {
-      return { success: false, message: 'No Cloudflare account ID configured' }
-    }
-    try {
-      const ok = await aiTestConnection(provider, key, accountId)
-      return ok
-        ? { success: true, message: 'Connection successful' }
-        : { success: false, message: 'Connection failed' }
-    } catch (err) {
-      return { success: false, message: (err as any).message }
-    }
+    const ok = await aiTestConnection()
+    return ok
+      ? { success: true, message: 'Connected to Nimi PC Runtime' }
+      : { success: false, message: 'Not connected to Nimi PC Runtime' }
   }
 
   loadSettings()
