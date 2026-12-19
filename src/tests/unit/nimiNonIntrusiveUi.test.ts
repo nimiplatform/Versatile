@@ -161,7 +161,7 @@ describe('Non-intrusive Nimi UI contract', () => {
     wrapper.unmount()
   })
 
-  it('AppShell editor toolbar omits NimiStorageIndicator while preserving the in-place writing model pill', async () => {
+  it('AppShell editor toolbar omits NimiStorageIndicator and permanent model pill (model selection lives in AI Settings)', async () => {
     const router = await makeTestRouter('/editor/1')
     const wrapper = mount(AppShell, {
       global: {
@@ -191,10 +191,7 @@ describe('Non-intrusive Nimi UI contract', () => {
     expect(header.exists()).toBe(true)
     expect(header.find('[data-test="nimi-storage-indicator"]').exists()).toBe(false)
     expect(header.text()).not.toContain('本地访客草稿')
-
-    const pills = header.findAll('nimi-model-pill')
-    expect(pills).toHaveLength(1)
-    expect(pills[0].attributes('slot-id')).toBe('writing')
+    expect(header.findAll('nimi-model-pill')).toHaveLength(0)
     wrapper.unmount()
   })
 

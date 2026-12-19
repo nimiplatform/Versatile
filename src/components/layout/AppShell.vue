@@ -614,7 +614,6 @@ watch(
           <BaseIcon name="search" :size="13" />
           <kbd class="font-ui text-xs">Ctrl K</kbd>
         </button>
-        <nimi-model-pill slot-id="writing" class="hidden md:inline-flex" />
         <!-- Diagnostics and secondary exports leave the 48px row on phones;
              every one of them is still reachable from the palette or Settings. -->
         <ContextStatusIndicator class="hidden sm:flex" />
