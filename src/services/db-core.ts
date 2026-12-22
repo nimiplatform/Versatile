@@ -138,7 +138,7 @@ export function createVersatileDexie(dbName: string): VersatileDB {
           displayName: 'Test User',
           createdAt: new Date().toISOString()
         })
-        const projectsWithoutUser = await instance.projects.filter((p: any) => !p.userId).toArray()
+        const projectsWithoutUser = await instance.projects.filter((p) => !p.userId).toArray()
         for (const p of projectsWithoutUser) {
           await instance.projects.update(p.id, { userId: testUser })
         }
@@ -466,8 +466,8 @@ export async function inspectGuestDatabase(): Promise<{
     const projects = await _activeDb.projects.toArray()
     return {
       count: projects.length,
-      projectNames: projects.map((p: any) => String(p.name || 'Untitled')),
-      projectIds: projects.map((p: any) => p.id)
+      projectNames: projects.map((p) => String(p.name || 'Untitled')),
+      projectIds: projects.map((p) => p.id)
     }
   }
   const guestDb = createVersatileDexie(GUEST_DB_NAME)
@@ -476,8 +476,8 @@ export async function inspectGuestDatabase(): Promise<{
     const projects = await guestDb.projects.toArray()
     return {
       count: projects.length,
-      projectNames: projects.map((p: any) => String(p.name || 'Untitled')),
-      projectIds: projects.map((p: any) => p.id)
+      projectNames: projects.map((p) => String(p.name || 'Untitled')),
+      projectIds: projects.map((p) => p.id)
     }
   } finally {
     guestDb.close()

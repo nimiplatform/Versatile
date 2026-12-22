@@ -1,5 +1,11 @@
 import type { NimiAppScope } from '@nimiplatform/app-shell'
-import { db, table, setUncommittedLocalChanges, type VersatileDB } from '../db-core'
+import {
+  db,
+  table,
+  setUncommittedLocalChanges,
+  type VersatileDB,
+  type VersatileTable
+} from '../db-core'
 
 export type NimiAppRuntimeClient = NimiAppScope['client']
 
@@ -85,7 +91,7 @@ export interface BookManifestV1 {
   }
 }
 
-export interface LibraryCatalogEntry {
+export type LibraryCatalogEntry = {
   bookUid: string
   name: string
   genre?: string
@@ -96,7 +102,7 @@ export interface LibraryCatalogEntry {
   revision: number
 }
 
-export interface LibraryCatalogV1 {
+export type LibraryCatalogV1 = {
   schemaVersion: 1
   updatedAt: string
   books: LibraryCatalogEntry[]
@@ -373,7 +379,6 @@ export async function captureProjectBundleFromDb(
   sourceDb: VersatileDB,
   projectId: string | number
 ): Promise<ProjectBundle | null> {
-  const src = sourceDb as unknown as Record<string, any>
   const allTables = [
     sourceDb.projects,
     sourceDb.manuscripts,
@@ -383,7 +388,7 @@ export async function captureProjectBundleFromDb(
     sourceDb.sections,
     sourceDb.subsections,
     sourceDb.snapshots,
-    ...PROJECT_KNOWLEDGE_TABLES.map((name) => src[name]).filter(Boolean)
+    ...PROJECT_KNOWLEDGE_TABLES.map((name) => sourceDb[name]).filter(Boolean)
   ]
 
   let captured: ProjectBundle | null = null
@@ -407,21 +412,21 @@ export async function captureProjectBundleFromDb(
       sourceDb.snapshots.where('projectId').equals(projectId).toArray()
     ])
 
-    const volumeIds = new Set(volumes.map((v: any) => v.id))
+    const volumeIds = new Set(volumes.map((v) => v.id))
     const volumeEntities =
       volumeIds.size > 0
-        ? (await sourceDb.volumeEntities.toArray()).filter((ve: any) => volumeIds.has(ve.volumeId))
+        ? (await sourceDb.volumeEntities.toArray()).filter((ve) => volumeIds.has(ve.volumeId))
         : []
 
     const knowledge: Record<string, Record<string, unknown>[]> = {}
     for (const tblName of PROJECT_KNOWLEDGE_TABLES) {
-      const tbl = src[tblName]
+      const tbl = sourceDb[tblName]
       if (!tbl) continue
       try {
         const rows = await tbl.where('projectId').equals(projectId).toArray()
         if (rows.length > 0) knowledge[tblName] = rows
       } catch {
-        const rows = (await tbl.toArray()).filter((r: any) => r?.projectId === projectId)
+        const rows = (await tbl.toArray()).filter((r) => r?.projectId === projectId)
         if (rows.length > 0) knowledge[tblName] = rows
       }
     }
@@ -470,11 +475,11 @@ export async function deleteLocalProjectBundle(projectId: string | number): Prom
   ]
   await db.transaction('rw', allTables, async () => {
     const existingVolumes = await db.volumes.where('projectId').equals(projectId).toArray()
-    const existingVolIds = new Set(existingVolumes.map((v: any) => v.id))
+    const existingVolIds = new Set(existingVolumes.map((v) => v.id))
     if (existingVolIds.size > 0) {
       const staleVe = (await db.volumeEntities.toArray())
-        .filter((ve: any) => existingVolIds.has(ve.volumeId))
-        .map((ve: any) => ve.id)
+        .filter((ve) => existingVolIds.has(ve.volumeId))
+        .map((ve) => ve.id)
       if (staleVe.length) await db.volumeEntities.bulkDelete(staleVe)
     }
 
@@ -493,15 +498,15 @@ export async function deleteLocalProjectBundle(projectId: string | number): Prom
         await tbl.where('projectId').equals(projectId).delete()
       } catch {
         const staleIds = (await tbl.toArray())
-          .filter((r: any) => r?.projectId === projectId)
-          .map((r: any) => r.id)
+          .filter((r) => r?.projectId === projectId)
+          .map((r) => r.id)
         if (staleIds.length) await tbl.bulkDelete(staleIds)
       }
     }
   })
 }
 
-function stripAutoPk(row: Record<string, unknown>, tbl: any): Record<string, unknown> {
+function stripAutoPk(row: Record<string, unknown>, tbl: VersatileTable): Record<string, unknown> {
   const copy = JSON.parse(JSON.stringify(row)) as Record<string, unknown>
   const pk = tbl?.schema?.primKey
   if (pk?.auto && typeof pk.keyPath === 'string') {
@@ -620,7 +625,10 @@ export async function importBundleAsNewProject(
         patch.parentBranchId = remapId(branchIdMap, oldRow.parentBranchId)
       }
       if (oldRow.whatIf && typeof oldRow.whatIf === 'object') {
-        const wi = JSON.parse(JSON.stringify(oldRow.whatIf)) as Record<string, any>
+        const wi = JSON.parse(JSON.stringify(oldRow.whatIf)) as Record<string, unknown> & {
+          sceneLedger?: Record<string, unknown>[]
+          lastMerge?: Record<string, unknown>
+        }
         if (wi.sourceBranchId != null) wi.sourceBranchId = remapId(branchIdMap, wi.sourceBranchId)
         if (wi.divergenceSectionId != null) {
           wi.divergenceSectionId = remapId(sectionIdMap, wi.divergenceSectionId)
@@ -629,7 +637,7 @@ export async function importBundleAsNewProject(
           wi.divergenceSubsectionId = remapId(subsectionIdMap, wi.divergenceSubsectionId)
         }
         if (Array.isArray(wi.sceneLedger)) {
-          wi.sceneLedger = wi.sceneLedger.map((entry: any) => ({
+          wi.sceneLedger = wi.sceneLedger.map((entry: Record<string, unknown>) => ({
             ...entry,
             sourceSubsectionId: remapId(subsectionIdMap, entry.sourceSubsectionId),
             branchSubsectionId: remapId(subsectionIdMap, entry.branchSubsectionId)
@@ -724,9 +732,7 @@ export async function applyProjectBundleToLocalDb(
   options: { preserveIds?: boolean } = {}
 ): Promise<string | number> {
   const preserveIds = options.preserveIds !== false
-  const existingByUid = (await db.projects.toArray()).find(
-    (p: any) => p?.bookUid === bundle.bookUid
-  )
+  const existingByUid = (await db.projects.toArray()).find((p) => p?.bookUid === bundle.bookUid)
   const targetProjectId = (existingByUid?.id ?? bundle.project.id) as string | number
 
   if (!preserveIds) {
@@ -764,11 +770,11 @@ export async function applyProjectBundleToLocalDb(
   await db.transaction('rw', allTables, async () => {
     if (preserveIds && targetProjectId !== undefined && targetProjectId !== null) {
       const existingVolumes = await db.volumes.where('projectId').equals(targetProjectId).toArray()
-      const existingVolIds = new Set(existingVolumes.map((v: any) => v.id))
+      const existingVolIds = new Set(existingVolumes.map((v) => v.id))
       if (existingVolIds.size > 0) {
         const staleVe = (await db.volumeEntities.toArray())
-          .filter((ve: any) => existingVolIds.has(ve.volumeId))
-          .map((ve: any) => ve.id)
+          .filter((ve) => existingVolIds.has(ve.volumeId))
+          .map((ve) => ve.id)
         if (staleVe.length) await db.volumeEntities.bulkDelete(staleVe)
       }
 
@@ -786,8 +792,8 @@ export async function applyProjectBundleToLocalDb(
           await tbl.where('projectId').equals(targetProjectId).delete()
         } catch {
           const staleIds = (await tbl.toArray())
-            .filter((r: any) => r?.projectId === targetProjectId)
-            .map((r: any) => r.id)
+            .filter((r) => r?.projectId === targetProjectId)
+            .map((r) => r.id)
           if (staleIds.length) await tbl.bulkDelete(staleIds)
         }
       }
@@ -887,10 +893,10 @@ export async function writeLibraryCatalog(
         revision: b.revision
       }))
     })
-    await scope.client.storage.writeJson(RUNTIME_LIBRARY_INDEX_PATH, compact as any)
+    await scope.client.storage.writeJson(RUNTIME_LIBRARY_INDEX_PATH, compact)
     return
   }
-  await scope.client.storage.writeJson(RUNTIME_LIBRARY_INDEX_PATH, sanitized as any)
+  await scope.client.storage.writeJson(RUNTIME_LIBRARY_INDEX_PATH, sanitized)
 }
 
 export async function readBookFromRuntime(

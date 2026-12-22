@@ -256,7 +256,7 @@ describe('Nimi Guest-Preview UX, requireNimiRuntime gating & account lifecycle i
     projectStore.currentProjectId = projectId
     projectStore.currentProjectName = 'Account A Secret Draft'
 
-    // 1. Transient Web disconnect (`nimi:disconnected({ retained: true })` followed immediately by `nimi:scope-change({ scope: null, viewKey })` while webView !== null)
+    // 1. Transient Web disconnect (`nimi:disconnected({ retained: true })` followed immediately by `nimi:scope-change({ scope: null, viewKey })` while view !== null)
     await env.triggerRetainedTransientDisconnect()
     expect(getActiveDbName()).toBe(acctADbName)
     expect(nimiSessionState.retainedDisconnected).toBe(true)
@@ -348,8 +348,10 @@ describe('Nimi Guest-Preview UX, requireNimiRuntime gating & account lifecycle i
     await switchActiveDatabase(GUEST_DB_NAME)
     const env2 = createFakeNimiEnvironment({ accountId: 'acct-late-sync', runtime })
     attachToNimiShell(env2.shell)
-    const scopeForInteractive = runtime.createScope({ viewKey: 'vk-late-sync' })
-    env2.requireRuntimeSpy.mockResolvedValueOnce({ ok: true, scope: scopeForInteractive } as any)
+    env2.requireRuntimeSpy.mockImplementationOnce(async () => ({
+      ok: true as const,
+      scope: await env2.connectAccount({ viewKey: 'vk-late-sync', emitScopeChange: false })
+    }))
 
     const syncRes = await syncAllDirtyProjectsToRuntime({ interactive: true })
     expect(syncRes.committed).toBe(0)
@@ -470,7 +472,7 @@ describe('Nimi Guest-Preview UX, requireNimiRuntime gating & account lifecycle i
     wrapper.unmount()
   })
 
-  it('handles @nimiplatform/app-shell@0.27 scope-change reasons: manual-disconnect, cross-account viewKey cleanup, and explicit signed-out clearing revocation', async () => {
+  it('handles @nimiplatform/app-shell@0.28 scope-change reasons: manual-disconnect, cross-account viewKey cleanup, and explicit signed-out clearing revocation', async () => {
     const env = createFakeNimiEnvironment({ accountId: 'acct-v27-A', displayName: 'Author 27A' })
     attachToNimiShell(env.shell)
     await env.connectAccount({ viewKey: 'vk-27-A' })
@@ -513,7 +515,25 @@ describe('Nimi Guest-Preview UX, requireNimiRuntime gating & account lifecycle i
     expect(nimiSessionState.revokedReason).toBeNull()
   })
 
-  it('preserves uncommitted drafts across Hosted Web distinct viewKeys (scope=connection-1->2, identity=identity-1, webView=web-1-1) on late-attach, nimi:ready, transient disconnect, and reconnect, and prevents in-flight revocation purge from clobbering explicit sign-out', async () => {
+  it('distinguishes an absent view from snapshot-only revocation, including late attach', async () => {
+    const env = createFakeNimiEnvironment()
+    await env.updateAdmission(true)
+    attachToNimiShell(env.shell)
+    expect(nimiSessionState.revokedReason).toBe('revoked')
+
+    await env.connectAccount()
+    const accountDb = getActiveDbName()
+    expect(accountDb).not.toBe(GUEST_DB_NAME)
+    await env.updateAdmission(false)
+    expect(nimiSessionState.connected).toBe(false)
+    expect(getActiveDbName()).toBe(accountDb)
+    expect(nimiSessionState.revokedReason).toBeNull()
+    await env.updateAdmission(true)
+    expect(nimiSessionState.revokedReason).toBe('revoked')
+    expect(getActiveDbName()).toBe(GUEST_DB_NAME)
+  })
+
+  it('preserves uncommitted drafts across Hosted Web distinct viewKeys (scope=connection-1->2, identity=identity-1, view=web-1-1) on late-attach, nimi:ready, transient disconnect, and reconnect, and prevents in-flight revocation purge from clobbering explicit sign-out', async () => {
     const runtime = createFakeRuntimeBackend()
     const env = createFakeNimiEnvironment({
       accountId: 'acct-hosted-web',
@@ -521,11 +541,11 @@ describe('Nimi Guest-Preview UX, requireNimiRuntime gating & account lifecycle i
       runtime
     })
 
-    // 1. Late-attach with distinct 0.27 Hosted Web keys (scope.viewKey !== identity.viewKey !== webView.viewKey)
+    // 1. Late-attach with distinct 0.28 Hosted Web keys (scope.viewKey !== identity.viewKey !== view.viewKey)
     await env.connectAccount({
       scopeViewKey: 'connection-1',
       identityViewKey: 'identity-1',
-      webViewKey: 'web-1-1',
+      stableViewKey: 'web-1-1',
       emitScopeChange: false
     })
     attachToNimiShell(env.shell)
@@ -543,7 +563,7 @@ describe('Nimi Guest-Preview UX, requireNimiRuntime gating & account lifecycle i
     )
     markProjectDirty(projectId)
 
-    // 2. Transient disconnect emits webView.viewKey ('web-1-1') while identity.viewKey stays 'identity-1'
+    // 2. Transient disconnect emits view.viewKey ('web-1-1') while identity.viewKey stays 'identity-1'
     await env.triggerRetainedTransientDisconnect()
     expect(getActiveDbName()).toBe(acctDbName)
     expect(nimiSessionState.mode).toBe('nimi')
@@ -553,11 +573,11 @@ describe('Nimi Guest-Preview UX, requireNimiRuntime gating & account lifecycle i
       'Hosted Web Retained Draft'
     ])
 
-    // 3. Reconnect with a brand-new per-connection scope.viewKey ('connection-2') while webView.viewKey stays 'web-1-1'
+    // 3. Reconnect with a brand-new per-connection scope.viewKey ('connection-2') while view.viewKey stays 'web-1-1'
     await env.connectAccount({
       scopeViewKey: 'connection-2',
       identityViewKey: 'identity-1',
-      webViewKey: 'web-1-1'
+      stableViewKey: 'web-1-1'
     })
     expect(getActiveDbName()).toBe(acctDbName)
     expect(nimiSessionState.connected).toBe(true)
