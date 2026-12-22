@@ -10,6 +10,7 @@ import { testOllamaConnection } from '../services/ollamaService'
 import { addSparkHistory, getSparkHistory, clearSparkHistory } from '../services/dbService'
 import { STORAGE_KEYS } from '../config/storageKeys'
 import { useLocalStorage } from '../utils/useLocalStorage'
+import { isNimiConnectionRequiredError } from '../services/nimi/nimiSession'
 
 export const useSparkStore = defineStore('spark', () => {
   const history = ref<any[]>([])
@@ -54,7 +55,7 @@ export const useSparkStore = defineStore('spark', () => {
       }
       return promptText
     } catch (err: any) {
-      error.value = err.message
+      error.value = isNimiConnectionRequiredError(err) ? null : err.message
       throw err
     } finally {
       isGenerating.value = false
@@ -88,7 +89,7 @@ export const useSparkStore = defineStore('spark', () => {
       }
       return outline
     } catch (err: any) {
-      error.value = err.message
+      error.value = isNimiConnectionRequiredError(err) ? null : err.message
       currentOutline.value = null
       throw err
     } finally {
@@ -129,7 +130,7 @@ export const useSparkStore = defineStore('spark', () => {
       }
       return result.text
     } catch (err: any) {
-      error.value = err.message
+      error.value = isNimiConnectionRequiredError(err) ? null : err.message
       currentContent.value = null
       throw err
     } finally {
@@ -174,7 +175,7 @@ export const useSparkStore = defineStore('spark', () => {
       }
       return result.text
     } catch (err: any) {
-      error.value = err.message
+      error.value = isNimiConnectionRequiredError(err) ? null : err.message
       currentStreamingContent.value = ''
       throw err
     } finally {

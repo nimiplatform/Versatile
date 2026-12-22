@@ -3,10 +3,7 @@ import { ref, inject } from 'vue'
 import { useSparkStore } from '../../stores/sparkStore'
 import { useStoryBibleStore } from '../../stores/storyBibleStore'
 import { useProjectStore } from '../../stores/projectStore'
-import {
-  saveOpenAIKey as saveKeyFromOllama,
-  useCompactConversation
-} from '../../composables/useOllama'
+import { useCompactConversation } from '../../composables/useOllama'
 import { useContextRetrieval } from '../../composables/useContextRetrieval'
 import { useAsyncError } from '../../composables/useAsyncError'
 const { onAsyncError } = useAsyncError()
@@ -22,7 +19,6 @@ import BaseChip from '../ui/BaseChip.vue'
 import BaseSwitch from '../ui/BaseSwitch.vue'
 import BaseButton from '../ui/BaseButton.vue'
 import BaseAlert from '../ui/BaseAlert.vue'
-import Modal from '../shared/Modal.vue'
 
 defineProps({
   embedded: Boolean
@@ -41,8 +37,6 @@ const idea = ref('')
 const tone = ref('tense')
 const targetLength = ref('full')
 const currentPrompt = ref('')
-const showOpenAISettings = ref(false)
-const openaiKeyInput = ref('')
 const showContextPreview = ref(false)
 const contextPreview = ref(null)
 const contextPreviewLoading = ref(false)
@@ -159,15 +153,6 @@ function insertIntoFlow(text) {
   } else {
     // Fallback: append to document content if inject is unavailable
     projectStore.updateContent(projectStore.documentContent + '\n\n' + text)
-  }
-}
-
-function saveOpenAIKeyLocal() {
-  if (openaiKeyInput.value.trim()) {
-    saveKeyFromOllama(openaiKeyInput.value.trim())
-    sparkStore.testConnection()
-    showOpenAISettings.value = false
-    openaiKeyInput.value = ''
   }
 }
 
@@ -471,43 +456,6 @@ function clearHistory() {
           </div>
         </div>
       </div>
-
-      <Modal
-        :show="showOpenAISettings"
-        aria-label="Configure AI provider"
-        @close="showOpenAISettings = false"
-      >
-        <div class="p-6">
-          <h3 class="type-display text-xs text-text-primary mb-1">Configure AI provider</h3>
-          <p class="font-ui text-sm text-text-secondary mb-4">
-            Ollama is unavailable. Enter an OpenAI API key to use GPT as a fallback.
-          </p>
-          <input
-            v-model="openaiKeyInput"
-            type="password"
-            placeholder="sk-…"
-            autofocus
-            class="w-full px-3 py-2 border border-border-subtle rounded-lg text-sm mb-4 focus:outline-hidden focus:ring-2 focus:ring-accent/50 bg-bg-secondary text-text-primary font-ui"
-            @keyup.enter="saveOpenAIKeyLocal"
-          />
-          <div class="flex justify-end gap-2">
-            <BaseButton variant="secondary" size="md" @click="showOpenAISettings = false"
-              >Cancel</BaseButton
-            >
-            <BaseButton
-              variant="primary"
-              size="md"
-              :disabled="!openaiKeyInput.trim()"
-              @click="saveOpenAIKeyLocal"
-            >
-              Save key
-            </BaseButton>
-          </div>
-          <p class="font-ui text-xs text-text-hint mt-3">
-            Your API key is stored locally and never sent anywhere except OpenAI.
-          </p>
-        </div>
-      </Modal>
     </div>
   </ErrorBoundary>
 </template>

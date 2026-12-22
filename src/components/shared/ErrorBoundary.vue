@@ -1,6 +1,7 @@
 <script setup>
 import { ref, onErrorCaptured, provide } from 'vue'
 import BaseIcon from './BaseIcon.vue'
+import { isNimiConnectionRequiredError } from '../../services/nimi/nimiSession'
 
 defineProps({
   fallbackTitle: {
@@ -17,12 +18,14 @@ const emit = defineEmits(['error'])
 const hasError = ref(false)
 
 onErrorCaptured((err) => {
+  if (isNimiConnectionRequiredError(err)) return false
   hasError.value = true
   emit('error', err)
   return false
 })
 
 function captureAsyncError(err) {
+  if (isNimiConnectionRequiredError(err)) return
   hasError.value = true
   emit('error', err)
 }

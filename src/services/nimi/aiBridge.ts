@@ -1,7 +1,7 @@
 import type { NimiResponseFormat } from '@nimiplatform/sdk/ai'
 import type { NimiJsonObject, NimiUsage } from '@nimiplatform/sdk/contracts'
 import type { NimiLocalAppTextMessage, NimiLocalAppTextTurnInput } from '@nimiplatform/sdk/app'
-import type { NimiShellSlotState } from '@nimiplatform/app-shell'
+import { isNimiSlotReady } from '@nimiplatform/app-shell'
 import { FEATURES } from '../../config/ai'
 import {
   requireRuntimeScope,
@@ -11,19 +11,7 @@ import {
   type VersatileSlotId
 } from './nimiSession'
 
-const READY_SLOT_POSTURES = new Set(['local-configured', 'cloud-configured', 'external-configured'])
-
-/**
- * Exact `@nimiplatform/app-shell` slot posture classification.
- * Ready postures are strictly `local-configured`, `cloud-configured`, or
- * `external-configured`; unset (`not-configured` / `source === 'unset'`) and
- * unavailable (`local-unavailable`, `cloud-unavailable`, `external-unavailable`,
- * `unavailable`) all return false.
- */
-export function isNimiSlotReady(slotState: NimiShellSlotState | null | undefined): boolean {
-  if (!slotState) return false
-  return slotState.source !== 'unset' && READY_SLOT_POSTURES.has(slotState.posture)
-}
+export { isNimiSlotReady }
 
 export type NimiTextSlotId = 'writing' | 'planning' | 'review'
 

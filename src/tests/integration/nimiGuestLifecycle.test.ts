@@ -469,4 +469,111 @@ describe('Nimi Guest-Preview UX, requireNimiRuntime gating & account lifecycle i
 
     wrapper.unmount()
   })
+
+  it('handles @nimiplatform/app-shell@0.27 scope-change reasons: manual-disconnect, cross-account viewKey cleanup, and explicit signed-out clearing revocation', async () => {
+    const env = createFakeNimiEnvironment({ accountId: 'acct-v27-A', displayName: 'Author 27A' })
+    attachToNimiShell(env.shell)
+    await env.connectAccount({ viewKey: 'vk-27-A' })
+    const dbA = getActiveDbName()
+    expect(dbA).not.toBe(GUEST_DB_NAME)
+
+    await createSampleBook('Private 27A Draft', '<p>Secret 27A prose.</p>')
+
+    // 1. Cross-account viewKey change (`reason: 'session-changed'`, `retained: false`) MUST purge Account A immediately!
+    await env.triggerCrossAccountViewKeyChange('vk-27-B')
+    expect(getActiveDbName()).toBe(GUEST_DB_NAME)
+    expect(nimiSessionState.mode).toBe('guest')
+    expect(nimiSessionState.revokedReason).toBeNull()
+    const checkA = createVersatileDexie(dbA)
+    await checkA.open()
+    expect(await checkA.projects.count()).toBe(0)
+    checkA.close()
+
+    // 2. Manual disconnect (`reason: 'manual-disconnect'`, `retained: false`) purges private DB cleanly without marking revokedReason
+    await env.connectAccount({ accountId: 'acct-v27-B', viewKey: 'vk-27-B2' })
+    const dbB = getActiveDbName()
+    await createSampleBook('Private 27B Draft', '<p>Secret 27B prose.</p>')
+    await env.manualDisconnect()
+    expect(getActiveDbName()).toBe(GUEST_DB_NAME)
+    expect(nimiSessionState.mode).toBe('guest')
+    expect(nimiSessionState.revokedReason).toBeNull()
+    const checkB = createVersatileDexie(dbB)
+    await checkB.open()
+    expect(await checkB.projects.count()).toBe(0)
+    checkB.close()
+
+    // 3. Explicit signed-out (`runtime.reason === 'signed-out'`) AFTER revocation MUST clear `revokedReason`!
+    await env.connectAccount({ accountId: 'acct-v27-C', viewKey: 'vk-27-C' })
+    await env.revoke('DEVICE_REVOKED')
+    expect(nimiSessionState.mode).toBe('guest')
+    expect(nimiSessionState.revokedReason).toBe('DEVICE_REVOKED')
+
+    await env.explicitSignOutStateOnly()
+    expect(nimiSessionState.mode).toBe('guest')
+    expect(nimiSessionState.revokedReason).toBeNull()
+  })
+
+  it('preserves uncommitted drafts across Hosted Web distinct viewKeys (scope=connection-1->2, identity=identity-1, webView=web-1-1) on late-attach, nimi:ready, transient disconnect, and reconnect, and prevents in-flight revocation purge from clobbering explicit sign-out', async () => {
+    const runtime = createFakeRuntimeBackend()
+    const env = createFakeNimiEnvironment({
+      accountId: 'acct-hosted-web',
+      displayName: 'Hosted Writer',
+      runtime
+    })
+
+    // 1. Late-attach with distinct 0.27 Hosted Web keys (scope.viewKey !== identity.viewKey !== webView.viewKey)
+    await env.connectAccount({
+      scopeViewKey: 'connection-1',
+      identityViewKey: 'identity-1',
+      webViewKey: 'web-1-1',
+      emitScopeChange: false
+    })
+    attachToNimiShell(env.shell)
+    await env.emitReady()
+
+    const acctDbName = getActiveDbName()
+    expect(acctDbName).not.toBe(GUEST_DB_NAME)
+    expect(nimiSessionState.mode).toBe('nimi')
+    expect(nimiSessionState.connected).toBe(true)
+
+    // Write an uncommitted local draft and mark it dirty
+    const { projectId } = await createSampleBook(
+      'Hosted Web Retained Draft',
+      '<p>Draft edited before transient disconnect.</p>'
+    )
+    markProjectDirty(projectId)
+
+    // 2. Transient disconnect emits webView.viewKey ('web-1-1') while identity.viewKey stays 'identity-1'
+    await env.triggerRetainedTransientDisconnect()
+    expect(getActiveDbName()).toBe(acctDbName)
+    expect(nimiSessionState.mode).toBe('nimi')
+    expect(nimiSessionState.retainedDisconnected).toBe(true)
+    expect(nimiSessionState.connected).toBe(false)
+    expect((await db.projects.toArray()).map((p: any) => p.name)).toEqual([
+      'Hosted Web Retained Draft'
+    ])
+
+    // 3. Reconnect with a brand-new per-connection scope.viewKey ('connection-2') while webView.viewKey stays 'web-1-1'
+    await env.connectAccount({
+      scopeViewKey: 'connection-2',
+      identityViewKey: 'identity-1',
+      webViewKey: 'web-1-1'
+    })
+    expect(getActiveDbName()).toBe(acctDbName)
+    expect(nimiSessionState.connected).toBe(true)
+    expect(nimiSessionState.retainedDisconnected).toBe(false)
+    expect(nimiSessionState.syncState).toBe('synced')
+    expect((await db.projects.toArray()).map((p: any) => p.name)).toEqual([
+      'Hosted Web Retained Draft'
+    ])
+    // Dirty draft was flushed durably to Runtime on reconnect!
+    expect(runtime.manifestPaths().length).toBe(1)
+
+    // 4. Race test: explicit signed-out arriving WHILE an older revocation purge is still in-flight MUST stay cleared (`null`)!
+    const revokePurgePromise = purgePrivateSessionAndReturnToGuest('DEVICE_REVOKED')
+    await env.explicitSignOutStateOnly()
+    await revokePurgePromise
+    expect(nimiSessionState.mode).toBe('guest')
+    expect(nimiSessionState.revokedReason).toBeNull()
+  })
 })

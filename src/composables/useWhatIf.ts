@@ -1,6 +1,7 @@
 import { ref } from 'vue'
 import { aiGenerateJson } from './useAiService'
 import { FEATURES } from '../config/ai'
+import { isNimiConnectionRequiredError } from '../services/nimi/nimiSession'
 
 interface WhatIfAlternative {
   title: string
@@ -134,7 +135,10 @@ ${
       alternatives.value = (result.alternatives as WhatIfAlternative[]) || []
       return alternatives.value
     } catch (err: any) {
-      error.value = err.message || 'What If generation failed'
+      // When Nimi Center handled the connection/slot prompt, do not show a redundant red error.
+      if (!isNimiConnectionRequiredError(err)) {
+        error.value = err.message || 'What If generation failed'
+      }
       throw err
     } finally {
       isGenerating.value = false

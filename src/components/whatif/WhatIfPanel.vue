@@ -71,17 +71,23 @@ function storyBefore(sub) {
 async function handleGenerate() {
   const sub = sourceSub.value
   if (!sub) return
-  await generateAlternatives({
-    sceneProse: stripHtmlBlock(sub.content || ''),
-    // The scene's brief is its `description` (and what it was read to be);
-    // the panel used to read a `brief` field no scene has, so it sent nothing.
-    sceneBrief: { intent: sub.description || '', summary: sub.summary || '' },
-    // Only what happened BEFORE this scene. The old log was every scene title
-    // in the book, the future included, under "what has happened before".
-    chapterLog: storyBefore(sub),
-    premise: changeDescription.value,
-    voiceProfile: renderExtractedVoiceGuide(storyBibleStore.voiceProfile).join('\n')
-  })
+  try {
+    await generateAlternatives({
+      sceneProse: stripHtmlBlock(sub.content || ''),
+      // The scene's brief is its `description` (and what it was read to be);
+      // the panel used to read a `brief` field no scene has, so it sent nothing.
+      sceneBrief: { intent: sub.description || '', summary: sub.summary || '' },
+      // Only what happened BEFORE this scene. The old log was every scene title
+      // in the book, the future included, under "what has happened before".
+      chapterLog: storyBefore(sub),
+      premise: changeDescription.value,
+      voiceProfile: renderExtractedVoiceGuide(storyBibleStore.voiceProfile).join('\n')
+    })
+  } catch (e) {
+    if (!isNimiConnectionRequiredError(e)) {
+      // `useWhatIf` already populates `error` for non-connection errors.
+    }
+  }
 }
 
 function handleApply(index) {
@@ -116,6 +122,27 @@ async function handleReplace(index) {
 
 function handleClear() {
   clear()
+}
+
+/** Fork the book at the chosen scene for direct offline/guest manual editing without invoking AI. */
+async function handleForkManualBranch() {
+  const projectId = projectStore.currentProjectId
+  const sub = sourceSub.value
+  if (!projectId || !sub || !changeDescription.value.trim() || branches.state.busy) return
+  branchError.value = null
+  try {
+    const branch = await branches.fork(
+      projectId,
+      branchStore.activeBranchId,
+      sub.id,
+      changeDescription.value.trim()
+    )
+    await refreshBranches()
+    await branchStore.switchTo(projectId, branch.id)
+    openBranch(branch.id)
+  } catch (e) {
+    branchError.value = e?.message || 'The branch could not be created'
+  }
 }
 
 /** Fork the book at the chosen scene and plan the branch. */
@@ -285,6 +312,21 @@ const STATUS = {
             <BaseAlert v-if="branchError" variant="danger">{{ branchError }}</BaseAlert>
 
             <div class="flex flex-wrap items-center justify-end gap-2">
+              <BaseButton
+                variant="ghost"
+                size="md"
+                icon="git-branch"
+                :disabled="branches.state.busy || isGenerating || !changeDescription.trim()"
+                :title="
+                  changeDescription.trim()
+                    ? 'Fork into a branch immediately for manual editing, diff comparison, and merge without AI'
+                    : 'Describe the change first'
+                "
+                data-test="fork-manual-branch"
+                @click="handleForkManualBranch"
+              >
+                Fork manually
+              </BaseButton>
               <BaseButton
                 variant="secondary"
                 size="md"

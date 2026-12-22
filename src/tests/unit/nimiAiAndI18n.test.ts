@@ -29,40 +29,73 @@ describe('Nimi AI Bridge — slot postures, streamTurn lifecycle, cancellation, 
     __resetNimiSessionForTest()
   })
 
-  it('classifies exact @nimiplatform/app-shell NimiShellSlotState postures accurately', () => {
+  it('classifies exact @nimiplatform/app-shell@0.27 NimiShellSlotState readiness accurately', () => {
     expect(isNimiSlotReady(null)).toBe(false)
-    expect(
-      isNimiSlotReady({ slotId: 'writing', source: 'unset', posture: 'not-configured' } as any)
-    ).toBe(false)
-    expect(
-      isNimiSlotReady({ slotId: 'writing', source: 'local', posture: 'local-unavailable' } as any)
-    ).toBe(false)
-    expect(
-      isNimiSlotReady({ slotId: 'writing', source: 'cloud', posture: 'cloud-unavailable' } as any)
-    ).toBe(false)
     expect(
       isNimiSlotReady({
         slotId: 'writing',
-        source: 'external',
-        posture: 'external-unavailable'
+        source: 'unset',
+        posture: 'not-configured',
+        ready: false
       } as any)
     ).toBe(false)
     expect(
-      isNimiSlotReady({ slotId: 'writing', source: 'local', posture: 'unavailable' } as any)
+      isNimiSlotReady({
+        slotId: 'writing',
+        source: 'local',
+        posture: 'local-unavailable',
+        ready: false
+      } as any)
+    ).toBe(false)
+    expect(
+      isNimiSlotReady({
+        slotId: 'writing',
+        source: 'cloud',
+        posture: 'cloud-unavailable',
+        ready: false
+      } as any)
+    ).toBe(false)
+    expect(
+      isNimiSlotReady({
+        slotId: 'writing',
+        source: 'local-service',
+        posture: 'external-unavailable',
+        ready: false
+      } as any)
+    ).toBe(false)
+    // Retained transient disconnect keeps configured posture but sets ready: false -> MUST NOT be ready!
+    expect(
+      isNimiSlotReady({
+        slotId: 'writing',
+        source: 'local',
+        posture: 'local-configured',
+        ready: false
+      } as any)
     ).toBe(false)
 
-    // Ready postures
+    // Ready postures with ready: true
     expect(
-      isNimiSlotReady({ slotId: 'writing', source: 'local', posture: 'local-configured' } as any)
-    ).toBe(true)
-    expect(
-      isNimiSlotReady({ slotId: 'writing', source: 'cloud', posture: 'cloud-configured' } as any)
+      isNimiSlotReady({
+        slotId: 'writing',
+        source: 'local',
+        posture: 'local-configured',
+        ready: true
+      } as any)
     ).toBe(true)
     expect(
       isNimiSlotReady({
         slotId: 'writing',
-        source: 'external',
-        posture: 'external-configured'
+        source: 'cloud',
+        posture: 'cloud-configured',
+        ready: true
+      } as any)
+    ).toBe(true)
+    expect(
+      isNimiSlotReady({
+        slotId: 'writing',
+        source: 'local-service',
+        posture: 'external-configured',
+        ready: true
       } as any)
     ).toBe(true)
   })
@@ -89,7 +122,8 @@ describe('Nimi AI Bridge — slot postures, streamTurn lifecycle, cancellation, 
       env.shell.setSlotState('embedding', {
         slotId: 'embedding',
         source: 'local',
-        posture: badPosture
+        posture: badPosture,
+        ready: false
       } as any)
       expect(isNimiEmbeddingConfigured()).toBe(false)
       expect(await checkEmbeddingModelAvailable()).toBe(false)
@@ -101,6 +135,7 @@ describe('Nimi AI Bridge — slot postures, streamTurn lifecycle, cancellation, 
         slotId: 'embedding',
         source: 'local',
         posture: okPosture,
+        ready: true,
         modelName: 'bge-m3'
       } as any)
       expect(isNimiEmbeddingConfigured()).toBe(true)
@@ -233,7 +268,8 @@ describe('Nimi AI Bridge — slot postures, streamTurn lifecycle, cancellation, 
     env.shell.setSlotState('embedding', {
       slotId: 'embedding',
       source: 'local',
-      posture: 'local-unavailable'
+      posture: 'local-unavailable',
+      ready: false
     } as any)
     const unavailableEmbed = await nimiExecuteEmbeddings(['post-gen indexing'])
     expect(unavailableEmbed.vectors).toEqual([null])
@@ -252,6 +288,7 @@ describe('Nimi AI Bridge — slot postures, streamTurn lifecycle, cancellation, 
       slotId: 'embedding',
       source: 'local',
       posture: 'local-configured',
+      ready: true,
       modelName: 'bge-m3'
     } as any)
     env.runtime.scenarioExecuteMock.mockResolvedValueOnce({
@@ -278,6 +315,7 @@ describe('Nimi AI Bridge — slot postures, streamTurn lifecycle, cancellation, 
       slotId: 'decision',
       source: 'local',
       posture: 'local-unavailable',
+      ready: false,
       modelName: 'judge-7b'
     } as any)
     env.runtime.scenarioExecuteMock.mockReset()
@@ -291,6 +329,7 @@ describe('Nimi AI Bridge — slot postures, streamTurn lifecycle, cancellation, 
       slotId: 'decision',
       source: 'local',
       posture: 'local-configured',
+      ready: true,
       modelName: 'judge-7b'
     } as any)
     env.runtime.scenarioExecuteMock.mockResolvedValueOnce({

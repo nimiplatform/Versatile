@@ -93,6 +93,7 @@ export interface WhatIfMergeEntry {
 export interface WhatIfMergeRecord {
   mergedAt: string
   sourceBranchId: Id | null
+  previousStatus?: WhatIfMeta['status']
   entries: WhatIfMergeEntry[]
   previousChapterDigests: Record<string, unknown>[]
   previousVolumeDigests: Record<string, unknown>[]
@@ -143,6 +144,14 @@ async function writer() {
 }
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+function swallowNonCancellationError(err: unknown): null {
+  if (isNimiConnectionRequiredError(err)) throw err
+  if (err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError') {
+    throw err
+  }
+  return null
+}
 
 async function getBranchRow(branchId: Id): Promise<WhatIfBranch> {
   const b = (await tables.branches.get(branchId)) as unknown as WhatIfBranch | undefined
@@ -215,7 +224,10 @@ async function planPerScene(
       schema: DIVERGENCE_SCHEMA,
       schemaName: 'what_if_change'
     }
-  ).catch(() => null)) as { divergenceFact?: string; divergenceBrief?: string } | null
+  ).catch(swallowNonCancellationError)) as {
+    divergenceFact?: string
+    divergenceBrief?: string
+  } | null
   const fact = chooseDivergenceFact(div?.divergenceFact, premise)
   // Who the change is about, so each scene's fate is decided on what its own
   // text says about them, not on a summary that dropped them (§43).
@@ -239,7 +251,7 @@ async function planPerScene(
         temperature: 0,
         schema: FATE_SCHEMA,
         schemaName: 'what_if_scene'
-      }).catch(() => null)
+      }).catch(swallowNonCancellationError)
     // No usable answer: the scene stays as written, and says so.
     let fate = decideFate(await ask()) || {
       action: 'keep' as const,
@@ -258,7 +270,7 @@ async function planPerScene(
         sceneBriefPrompt({ divergenceFact: fact, scene }),
         PLAN_SYSTEM,
         { ...PLAN_OPTS, temperature: 0.3, schema: BRIEF_SCHEMA, schemaName: 'what_if_brief' }
-      ).catch(() => null)) as { brief?: string } | null
+      ).catch(swallowNonCancellationError)) as { brief?: string } | null
       planned.brief =
         b?.brief?.trim() ||
         `${scene.summary || scene.title} -- rewritten so it follows from: ${fact}`
@@ -289,7 +301,7 @@ async function checkAndRepair(
       synopsis: '',
       ledger
     })
-    .catch(() => null)) as {
+    .catch(swallowNonCancellationError)) as {
     characterIssues?: Array<{ contradictions: Array<{ between: string[] }> }>
   } | null
   const pairs = (report?.characterIssues || []).flatMap((i) =>
@@ -325,7 +337,7 @@ export function useWhatIfBranch() {
       }
       throw e
     } finally {
-      Object.assign(whatIfState, { busy: false, phase: '', message: '' })
+      Object.assign(whatIfState, { busy: false, phase: '', message: '', detail: '' })
     }
   }
 
@@ -435,7 +447,7 @@ export function useWhatIfBranch() {
           html
         },
         new AbortController().signal
-      ).catch(() => null)
+      ).catch(swallowNonCancellationError)
       if (!reading) continue
       factsOf.set(s.subsectionId, reading.keyFacts)
       // The branch's own knowledge of the new scene (summary, facts, cast).
@@ -515,7 +527,7 @@ export function useWhatIfBranch() {
           presencePrompt({ who, last, sceneTitle: `${s.chapterTitle}, ${s.title}`, prose }),
           PRESENCE_SYSTEM,
           { ...PLAN_OPTS, temperature: 0, schema: PRESENCE_SCHEMA, schemaName: 'whereabouts' }
-        ).catch(() => null)
+        ).catch(swallowNonCancellationError)
         const { issue, next } = decidePresence(
           answer,
           prose,
@@ -653,6 +665,18 @@ export function useWhatIfBranch() {
       const scenes = await branchScenes(projectId, branchId)
       const { before } = splitAt(scenes, b.whatIf.divergenceId)
       const row = await tables.subsections.get(s.subsectionId)
+      const prevRowSnapshot = row ? JSON.parse(JSON.stringify(row)) : null
+      const prevDigestSnapshot = await db.sceneDigests
+        .where({ projectId, subsectionId: s.subsectionId })
+        .first()
+      const prevDigestClone = prevDigestSnapshot
+        ? JSON.parse(JSON.stringify(prevDigestSnapshot))
+        : null
+      const prevStatesClone = JSON.parse(
+        JSON.stringify(
+          await db.entityStates.where({ projectId, sceneId: String(s.subsectionId) }).toArray()
+        )
+      ) as Record<string, unknown>[]
       const old = String(row?.content || '')
       const src =
         s.sourceSubsectionId == null ? null : await tables.subsections.get(s.sourceSubsectionId)
@@ -663,6 +687,35 @@ export function useWhatIfBranch() {
         narrativeTense(srcProse).tense
       )
       const targetWords = Number(row?.wordCount) || countWords(stripHtmlBlock(old)) || 1200
+
+      const restoreOriginalScene = async () => {
+        if (prevRowSnapshot) {
+          await db.subsections.put(prevRowSnapshot)
+        } else {
+          await updateSubsection(s.subsectionId as string, {
+            content: old,
+            wordCount: countWords(stripHtmlBlock(old)),
+            contentStatus: 'review'
+          })
+        }
+        await deleteSceneDigest(projectId as string, s.subsectionId as string)
+        if (prevDigestClone) {
+          const rest = { ...prevDigestClone }
+          delete rest.id
+          await db.sceneDigests.add(rest)
+        }
+        await deleteSceneEntityStates(projectId as string, String(s.subsectionId))
+        if (prevStatesClone.length > 0) {
+          await db.entityStates.bulkAdd(
+            prevStatesClone.map((st) => {
+              const rest = { ...st }
+              delete rest.id
+              return rest
+            })
+          )
+        }
+      }
+
       await updateSubsection(s.subsectionId as string, {
         description: brief,
         content: '',
@@ -671,15 +724,17 @@ export function useWhatIfBranch() {
       })
       await deleteSceneDigest(projectId as string, s.subsectionId as string)
       await deleteSceneEntityStates(projectId as string, String(s.subsectionId))
-      await writePending(projectId, branchId, branchCanon(planned, before), planned, targetWords)
+      try {
+        await writePending(projectId, branchId, branchCanon(planned, before), planned, targetWords)
+      } catch (err) {
+        // Canceling or failing AI rewrite MUST NOT leave the original scene blanked or overwritten.
+        await restoreOriginalScene()
+        throw err
+      }
       const now = await tables.subsections.get(s.subsectionId)
       if (!stripHtmlBlock(String(now?.content || ''))) {
         // Nothing written: put the scene back as it was.
-        await updateSubsection(s.subsectionId as string, {
-          content: old,
-          wordCount: countWords(stripHtmlBlock(old)),
-          contentStatus: 'review'
-        })
+        await restoreOriginalScene()
         throw new Error('The writer produced nothing; the scene is unchanged.')
       }
       const ruled = [
@@ -763,6 +818,56 @@ export function useWhatIfBranch() {
       const sorted = lengths.filter((n) => n > 0).sort((a, b) => a - b)
       const targetWords = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 1200
 
+      const previousStatus = b.whatIf.status
+      const previousPlanSnapshot = JSON.parse(JSON.stringify(planned)) as WhatIfPlan
+      const preWriteBackups: Array<{
+        subsectionId: Id
+        row: Record<string, unknown> | null
+        digest: Record<string, unknown> | null
+        entityStates: Record<string, unknown>[]
+      }> = []
+
+      for (const s of planned.scenes) {
+        if (s.action === 'keep') continue
+        const id = s.subsectionId
+        const [origRow, origDigest, origStates] = await Promise.all([
+          tables.subsections.get(id),
+          db.sceneDigests.where({ projectId, subsectionId: id }).first(),
+          db.entityStates.where({ projectId, sceneId: String(id) }).toArray()
+        ])
+        preWriteBackups.push({
+          subsectionId: id,
+          row: origRow ? JSON.parse(JSON.stringify(origRow)) : null,
+          digest: origDigest ? JSON.parse(JSON.stringify(origDigest)) : null,
+          entityStates: JSON.parse(JSON.stringify(origStates)) as Record<string, unknown>[]
+        })
+      }
+
+      const restorePreWriteState = async () => {
+        for (const backup of preWriteBackups) {
+          if (backup.row) {
+            await db.subsections.put(backup.row)
+          }
+          await deleteSceneDigest(projectId as string, backup.subsectionId as string)
+          if (backup.digest) {
+            const rest = { ...backup.digest }
+            delete rest.id
+            await db.sceneDigests.add(rest)
+          }
+          await deleteSceneEntityStates(projectId as string, String(backup.subsectionId))
+          if (backup.entityStates.length > 0) {
+            await db.entityStates.bulkAdd(
+              backup.entityStates.map((st) => {
+                const rest = { ...st }
+                delete rest.id
+                return rest
+              })
+            )
+          }
+        }
+        await saveMeta(branchId, { plan: previousPlanSnapshot, status: previousStatus })
+      }
+
       for (const s of planned.scenes) {
         const id = s.subsectionId
         if (s.action === 'drop') {
@@ -794,7 +899,13 @@ export function useWhatIfBranch() {
       }
       await saveMeta(branchId, { plan: planned, status: 'writing' })
 
-      await writePending(projectId, branchId, branchCanon(planned, before), planned, targetWords)
+      try {
+        await writePending(projectId, branchId, branchCanon(planned, before), planned, targetWords)
+      } catch (err) {
+        // Canceling Nimi Center or aborting AI branch write MUST NOT overwrite or delete branch scenes.
+        await restorePreWriteState()
+        throw err
+      }
       for (const s of revised) {
         const row = await tables.subsections.get(s.subsectionId)
         s.outcome = stripHtmlBlock(String(row?.content || '')) ? 'written' : 'failed'
@@ -828,25 +939,61 @@ export function useWhatIfBranch() {
     })
   }
 
-  /** Source scene vs branch scene, for every scene the plan touched. */
+  /**
+   * Source scene vs branch scene.
+   * - For planned/written/merged AI branches: compares every scene touched by the plan
+   *   plus any other manually edited scene in the branch.
+   * - For forked manual branches (guest mode without AI planning): compares every scene
+   *   in the branch against its source scene and returns all modified scenes so diff
+   *   comparison, selective merge, and rollback work 100% offline in guest mode.
+   */
   async function compare(projectId: Id, branchId: Id) {
     const b = await getBranchRow(branchId)
     const planned = b.whatIf.plan
-    if (!planned) return []
     const rows = []
-    for (const s of planned.scenes) {
-      const source =
-        s.sourceSubsectionId != null ? await tables.subsections.get(s.sourceSubsectionId) : null
-      const copy = s.action === 'drop' ? null : await tables.subsections.get(s.subsectionId)
+    const seenBranchIds = new Set<string>()
+
+    if (planned && (b.whatIf.status === 'written' || b.whatIf.status === 'merged')) {
+      for (const s of planned.scenes) {
+        seenBranchIds.add(String(s.subsectionId))
+        const source =
+          s.sourceSubsectionId != null ? await tables.subsections.get(s.sourceSubsectionId) : null
+        const copy = s.action === 'drop' ? null : await tables.subsections.get(s.subsectionId)
+        const before = String(source?.content || '')
+        const after = String(copy?.content || '')
+        if (s.action === 'keep' && before === after) continue
+        rows.push({
+          sceneNumber: s.sceneNumber,
+          title: s.title,
+          chapterTitle: s.chapterTitle,
+          action: s.action,
+          outcome: s.outcome || null,
+          sourceId: s.sourceSubsectionId,
+          branchId: s.subsectionId,
+          before,
+          after
+        })
+      }
+      return rows
+    }
+
+    // Manual editing path (forked / planned before AI write): diff every branch scene against source.
+    const scenes = await branchScenes(projectId, branchId)
+    for (const s of scenes) {
+      if (s.sourceSubsectionId == null || seenBranchIds.has(String(s.subsectionId))) continue
+      const [source, copy] = await Promise.all([
+        tables.subsections.get(s.sourceSubsectionId),
+        tables.subsections.get(s.subsectionId)
+      ])
       const before = String(source?.content || '')
       const after = String(copy?.content || '')
-      if (s.action === 'keep' && before === after) continue
+      if (before === after) continue
       rows.push({
         sceneNumber: s.sceneNumber,
         title: s.title,
         chapterTitle: s.chapterTitle,
-        action: s.action,
-        outcome: s.outcome || null,
+        action: 'revise' as const,
+        outcome: 'edited',
         sourceId: s.sourceSubsectionId,
         branchId: s.subsectionId,
         before,
@@ -1020,6 +1167,7 @@ export function useWhatIfBranch() {
             const lastMerge: WhatIfMergeRecord = {
               mergedAt: now,
               sourceBranchId: b.sourceBranchId,
+              previousStatus: b.whatIf.status,
               entries,
               previousChapterDigests,
               previousVolumeDigests
@@ -1151,7 +1299,7 @@ export function useWhatIfBranch() {
 
             const nextWhatIf: WhatIfMeta = {
               ...b.whatIf,
-              status: 'written',
+              status: lastMerge.previousStatus ?? 'written',
               lastMerge: null
             }
             await db.branches.update(branchId, {

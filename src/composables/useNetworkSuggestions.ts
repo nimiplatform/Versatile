@@ -6,6 +6,7 @@ import { getEmbedding, cosineSimilarity, clearEmbeddingCache } from '../services
 import { aiGenerate } from './useAiService'
 import { FEATURES } from '../config/ai'
 import { useGraphContext } from './useGraphContext'
+import { isNimiConnectionRequiredError } from '../services/nimi/nimiSession'
 
 function buildEntityText(entity: any, type: any) {
   switch (type) {
@@ -514,7 +515,7 @@ export function useNetworkSuggestions() {
 
     if (failCount > 0 && successCount === 0) {
       embeddingError.value =
-        'Failed to generate embeddings. Is Ollama running with nomic-embed-text?'
+        'Optional semantic embeddings are unavailable. Configure the embedding slot in Nimi Center or continue with lexical matching.'
     }
 
     embeddingsLoaded.value = true
@@ -739,6 +740,10 @@ Analyze these elements using semantic understanding and suggest meaningful new c
 
       return parsedSuggestions.slice(0, 15)
     } catch (error) {
+      if (isNimiConnectionRequiredError(error)) {
+        analysisError.value = ''
+        return []
+      }
       analysisError.value = 'Failed to generate suggestions: ' + (error as any).message
       return getAllSuggestions().slice(0, 5)
     } finally {
@@ -970,8 +975,16 @@ Rules:
           rawSuggestions = JSON.parse(match[0])
         }
       } catch (aiError) {
-        console.warn('[AutoGenerate] AI generation failed, falling back to embeddings:', aiError)
-        analysisError.value = 'Ollama unavailable — using embedding similarity instead.'
+        if (isNimiConnectionRequiredError(aiError)) {
+          analysisError.value = ''
+          return []
+        }
+        console.warn(
+          '[AutoGenerate] AI generation failed, falling back to local similarity:',
+          aiError
+        )
+        analysisError.value =
+          'AI planning slot unavailable — using local similarity matching instead.'
       }
 
       let enriched =
@@ -1365,6 +1378,10 @@ Suggest max 10 connections. Each:
             .filter(Boolean)
         }
       } catch (aiError) {
+        if (isNimiConnectionRequiredError(aiError)) {
+          analysisError.value = ''
+          return { connections: [], groups: [] }
+        }
         console.warn('[AutoGenerateNetworkWithGroups] AI failed:', (aiError as any).message)
       }
 
@@ -1420,6 +1437,10 @@ Suggest max 10 connections. Each:
         groups: groupSuggestionList
       }
     } catch (error) {
+      if (isNimiConnectionRequiredError(error)) {
+        analysisError.value = ''
+        return { connections: [], groups: [] }
+      }
       console.error('Auto-generate with groups failed:', error)
       analysisError.value = 'Failed to generate connections. Please try again.'
       return { connections: [], groups: [] }

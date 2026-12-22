@@ -95,7 +95,18 @@ describe('useAppInitialization — passive guest-preview boot', () => {
     mockGetSlotState.mockReturnValue({
       slotId: 'embedding',
       source: 'local',
-      posture: 'local-unavailable'
+      posture: 'local-unavailable',
+      ready: false
+    })
+    await app.checkModelAvailability()
+    expect(app.embeddingModelMissing.value).toBe('embedding')
+
+    // Retained transient disconnect (configured posture but ready: false) -> still flagged not ready
+    mockGetSlotState.mockReturnValue({
+      slotId: 'embedding',
+      source: 'local',
+      posture: 'local-configured',
+      ready: false
     })
     await app.checkModelAvailability()
     expect(app.embeddingModelMissing.value).toBe('embedding')
@@ -104,7 +115,8 @@ describe('useAppInitialization — passive guest-preview boot', () => {
     mockGetSlotState.mockReturnValue({
       slotId: 'embedding',
       source: 'local',
-      posture: 'local-configured'
+      posture: 'local-configured',
+      ready: true
     })
     await app.checkModelAvailability()
     expect(app.embeddingModelMissing.value).toBe('')
@@ -118,7 +130,8 @@ describe('useAppInitialization — passive guest-preview boot', () => {
     mockGetSlotState.mockReturnValue({
       slotId: 'embedding',
       source: 'local',
-      posture: 'local-unavailable'
+      posture: 'local-unavailable',
+      ready: false
     })
 
     const app = useAppInitialization()

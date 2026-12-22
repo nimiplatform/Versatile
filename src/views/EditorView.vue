@@ -362,7 +362,7 @@ function onCharacterChatClose() {
       <template #polish>
         <PolishDrawer v-if="ollamaAvailable" ref="polishDrawerRef" />
         <div v-else class="p-4 text-center text-text-secondary">
-          AI features disabled — Ollama unavailable
+          AI features require connecting your Nimi PC in Nimi Center
         </div>
       </template>
 
@@ -425,7 +425,7 @@ function onCharacterChatClose() {
       <template #beta-reader>
         <BetaReaderPanel v-if="ollamaAvailable" @navigate="handleBetaReaderNavigate" />
         <div v-else class="p-4 text-center text-text-secondary">
-          AI features disabled — Ollama unavailable
+          AI features require connecting your Nimi PC in Nimi Center
         </div>
       </template>
       <template #cost-dashboard>

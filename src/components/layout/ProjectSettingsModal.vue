@@ -2,7 +2,11 @@
 import { ref, watch, computed, onBeforeUnmount } from 'vue'
 import { useProjectStore } from '../../stores/projectStore'
 import { ollamaGenerate, ollamaEmbeddings, cosineSimilarity } from '../../services/ollamaService'
-import { nimiSessionState, getSlotState } from '../../services/nimi/nimiSession'
+import {
+  nimiSessionState,
+  getSlotState,
+  isNimiConnectionRequiredError
+} from '../../services/nimi/nimiSession'
 import {
   getDailyGoal,
   setDailyGoal,
@@ -257,12 +261,16 @@ Write a clear, engaging synopsis that could hook a reader or serve as a blurb.`
       userPrompt,
       'You are a skilled editor and story analyst who writes compelling synopses.'
     )
-    localSynopsis.value = response.trim()
+    const generated = response?.trim()
+    if (generated) {
+      localSynopsis.value = generated
+    }
   } catch (e) {
-    console.error('Failed to generate synopsis:', e.message || e)
-    onAsyncError(e)
-    localSynopsis.value =
-      'Failed to generate synopsis. Please try again or check Ollama connection.'
+    // Canceling Nimi Center or failing AI generation MUST NOT overwrite the author's existing synopsis.
+    if (!isNimiConnectionRequiredError(e)) {
+      console.error('Failed to generate synopsis:', e.message || e)
+      onAsyncError(e)
+    }
   } finally {
     isGeneratingSynopsis.value = false
   }
@@ -391,10 +399,15 @@ Return ONLY the improved synopsis text, no preamble or explanation.`
       userPrompt,
       'You are a professional editor who improves synopses while preserving the original content.'
     )
-    localSynopsis.value = response.trim()
+    const enhanced = response?.trim()
+    if (enhanced) {
+      localSynopsis.value = enhanced
+    }
   } catch (e) {
-    console.error('Failed to enhance synopsis:', e.message || e)
-    onAsyncError(e)
+    if (!isNimiConnectionRequiredError(e)) {
+      console.error('Failed to enhance synopsis:', e.message || e)
+      onAsyncError(e)
+    }
   } finally {
     isEnhancingSynopsis.value = false
   }

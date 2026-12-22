@@ -13,6 +13,7 @@ import {
 } from '../services/dbService'
 import { useLocalStorage } from '../utils/useLocalStorage'
 import { STORAGE_KEYS } from '../config/storageKeys'
+import { isNimiConnectionRequiredError } from '../services/nimi/nimiSession'
 
 export const usePolishStore = defineStore('polish', () => {
   const annotations = ref<any[]>([])
@@ -122,7 +123,11 @@ export const usePolishStore = defineStore('polish', () => {
 
       return result
     } catch (err: any) {
-      error.value = err.message
+      if (isNimiConnectionRequiredError(err)) {
+        error.value = null
+      } else {
+        error.value = err.message
+      }
       throw err
     } finally {
       isAnalyzing.value = false

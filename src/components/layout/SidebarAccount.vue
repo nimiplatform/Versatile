@@ -7,6 +7,7 @@ import { useProjectStore } from '../../stores/projectStore'
 import BaseIcon from '../shared/BaseIcon.vue'
 import BasePopover from '../ui/BasePopover.vue'
 import { editedAgo, initialsOf } from '../../utils/relativeTime'
+import { nimiSessionState, openNimiCenter } from '../../services/nimi/nimiSession'
 
 /**
  * Sidebar footer identity, and the account card behind it.
@@ -27,10 +28,15 @@ const recentProjects = ref([])
 const loadingProjects = ref(false)
 
 const displayName = computed(
-  () => auth.localUser?.displayName || auth.user?.displayName || auth.user?.username || 'You'
+  () => auth.activeDisplayName || auth.localUser?.displayName || auth.user?.displayName || 'You'
 )
 const secondaryLine = computed(
-  () => auth.localUser?.username || auth.user?.email || auth.user?.username || ''
+  () =>
+    (nimiSessionState.mode === 'nimi'
+      ? nimiSessionState.handle
+        ? `@${nimiSessionState.handle}`
+        : 'Nimi PC'
+      : 'Local guest workspace') || ''
 )
 const initials = computed(() => initialsOf(displayName.value))
 
@@ -71,10 +77,15 @@ function goToWorkspace(close) {
   router.push('/workspace')
 }
 
+function openAccountCenter(close) {
+  close()
+  openNimiCenter({ section: 'account' })
+}
+
 async function signOut(close) {
   close()
   await auth.logout()
-  router.push('/login')
+  router.push('/workspace')
 }
 </script>
 
@@ -183,11 +194,19 @@ async function signOut(close) {
           All projects
         </button>
         <button
+          class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 font-ui text-xs text-text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-text-primary"
+          @click="openAccountCenter(close)"
+        >
+          <BaseIcon name="user" :size="13" class="shrink-0" />
+          Nimi Center
+        </button>
+        <button
+          v-if="nimiSessionState.mode === 'nimi'"
           class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 font-ui text-xs text-text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-danger"
           @click="signOut(close)"
         >
           <BaseIcon name="log-out" :size="13" class="shrink-0" />
-          Sign out
+          Return to guest mode
         </button>
       </div>
     </template>

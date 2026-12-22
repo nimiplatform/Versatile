@@ -1,10 +1,21 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
+import { mount, flushPromises } from '@vue/test-utils'
 import { db, GUEST_DB_NAME, switchActiveDatabase } from '@/services/db-core'
 import { copyManuscriptToBranch, forkBranchAtomic } from '@/services/db-branches'
 import { useWhatIfBranch } from '@/composables/useWhatIfBranch'
 import { useSnapshotStore } from '@/stores/snapshotStore'
-import { attachToNimiShell, __resetNimiSessionForTest } from '@/services/nimi/nimiSession'
+import { useProjectStore } from '@/stores/projectStore'
+import { useSparkStore } from '@/stores/sparkStore'
+import { useStoryBibleStore } from '@/stores/storyBibleStore'
+import { useNetworkSuggestions } from '@/composables/useNetworkSuggestions'
+import WhatIfBranchView from '@/components/whatif/WhatIfBranchView.vue'
+import {
+  attachToNimiShell,
+  NimiConnectionRequiredError,
+  __resetNimiSessionForTest
+} from '@/services/nimi/nimiSession'
+import { NIMI_CONNECTION_REQUIRED_REASON_CODE } from '@nimiplatform/app-shell'
 import { createFakeNimiEnvironment } from './nimiTestHarness'
 
 // Deterministic stand-in planner/writer/critic matching `whatIfBranch.test.js`
@@ -37,14 +48,25 @@ const aiGenerateJson = vi.fn(async (prompt: string) => {
   return { brief: 'Rewrite this scene after Kael defects to Obsidian Tower.' }
 })
 
-vi.mock('@/composables/useAiService', () => ({
-  aiGenerateJson: (prompt: string) => aiGenerateJson(prompt)
-}))
+vi.mock('@/composables/useAiService', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/composables/useAiService')>()
+  return {
+    ...actual,
+    aiGenerateJson: (prompt: string) => aiGenerateJson(prompt)
+  }
+})
+
+let nextWriteWhatIfError: Error | null = null
 
 vi.mock('@/composables/useVolumeStoryGenerator', () => ({
   useVolumeStoryGenerator: () => ({
     progress: { statusText: '' },
     async writeWhatIf(args: { projectId: number }) {
+      if (nextWriteWhatIfError) {
+        const err = nextWriteWhatIfError
+        nextWriteWhatIfError = null
+        throw err
+      }
       const { useBranchStore } = await import('@/stores/branchStore')
       const branchId = useBranchStore().activeBranchId
       const pending = await db.subsections
@@ -510,5 +532,237 @@ describe('Versatile Audit Acceptance — Chapter 5 What-If branch, selective 2-s
       .count()
     expect(copiedScenes).toBe(baselineCountSubsections)
     expect(copiedStates).toBe(baselineCountSubsections)
+  })
+
+  it('supports offline guest-mode manual branching, manual prose edit, diff compare, selective merge, and rollback with zero AI or login', async () => {
+    const { projectId, mainBranchId, chapter5SceneIds } = await seedFiveChapterNovel()
+    const whatIf = useWhatIfBranch()
+
+    // 1. Fork in guest mode without running AI plan/write
+    const branch = await whatIf.fork(
+      projectId,
+      mainBranchId,
+      chapter5SceneIds[0],
+      'Manual guest alternate ending'
+    )
+    expect(branch.whatIf.status).toBe('forked')
+
+    // 2. Manually edit two scenes in the forked branch
+    const branchSubs = await db.subsections.where({ projectId, branchId: branch.id }).toArray()
+    const copyS1 = branchSubs.find((s: any) => s.sourceSubsectionId === chapter5SceneIds[0])!
+    const copyS2 = branchSubs.find((s: any) => s.sourceSubsectionId === chapter5SceneIds[1])!
+    await db.subsections.update(copyS1.id, {
+      content: '<p>Guest manual rewrite for Chapter 5 Scene 1.</p>'
+    })
+    await db.subsections.update(copyS2.id, {
+      content: '<p>Guest manual rewrite for Chapter 5 Scene 2.</p>'
+    })
+
+    // 3. Diff comparison works directly without AI plan
+    const diffs = await whatIf.compare(projectId, branch.id)
+    expect(diffs).toHaveLength(2)
+    expect(diffs.map((d) => d.sourceId).sort()).toEqual(
+      [chapter5SceneIds[0], chapter5SceneIds[1]].sort()
+    )
+    expect(diffs[0].before).toContain('Original main prose')
+    expect(diffs[0].after).toContain('Guest manual rewrite')
+
+    // 4. Selectively merge ONLY Scene 1 into main -> Scene 2 stays original
+    const merged = await whatIf.merge(projectId, branch.id, [chapter5SceneIds[0]])
+    expect(merged).toBe(1)
+    expect((await db.subsections.get(chapter5SceneIds[0])).content).toBe(
+      '<p>Guest manual rewrite for Chapter 5 Scene 1.</p>'
+    )
+    expect((await db.subsections.get(chapter5SceneIds[1])).content).toContain(
+      'Original main prose for Chapter 5 Scene 2'
+    )
+
+    // 5. Rollback restores original prose and branch status ('forked') atomically
+    await whatIf.rollbackMerge(projectId, branch.id)
+    expect((await db.subsections.get(chapter5SceneIds[0])).content).toContain(
+      'Original main prose for Chapter 5 Scene 1'
+    )
+    expect((await db.branches.get(branch.id)).whatIf.status).toBe('forked')
+  })
+
+  it('canceling AI rewrite or branch write (NimiConnectionRequiredError) NEVER overwrites original prose or digests', async () => {
+    const { projectId, mainBranchId, chapter5SceneIds } = await seedFiveChapterNovel()
+    const whatIf = useWhatIfBranch()
+
+    const branch = await whatIf.fork(
+      projectId,
+      mainBranchId,
+      chapter5SceneIds[0],
+      'What if Kael stays loyal?'
+    )
+    const plan = await whatIf.plan(projectId, branch.id)
+    const targetScene = plan.scenes[0]
+    const originalSubBeforeWrite = await db.subsections.get(targetScene.subsectionId)
+    const originalDigestBeforeWrite = await db.sceneDigests
+      .where({ projectId, subsectionId: targetScene.subsectionId })
+      .first()
+
+    // Force writer to throw NimiConnectionRequiredError inside writeWhatIf (after pre-write blanking,
+    // simulating user canceling Nimi Center during AI branch write)
+    const cancelErr = new NimiConnectionRequiredError({
+      ok: false,
+      reason: 'signed-out',
+      reasonCode: NIMI_CONNECTION_REQUIRED_REASON_CODE,
+      prompted: true,
+      slotId: 'writing'
+    })
+    nextWriteWhatIfError = cancelErr
+
+    await expect(whatIf.write(projectId, branch.id)).rejects.toBe(cancelErr)
+
+    // Original branch prose, digest, and 'planned' status MUST remain 100% intact!
+    const afterCancelSub = await db.subsections.get(targetScene.subsectionId)
+    const afterCancelDigest = await db.sceneDigests
+      .where({ projectId, subsectionId: targetScene.subsectionId })
+      .first()
+    expect(afterCancelSub.content).toBe(originalSubBeforeWrite.content)
+    expect(afterCancelDigest?.summary).toBe(originalDigestBeforeWrite?.summary)
+    expect((await db.branches.get(branch.id)).whatIf.status).toBe('planned')
+
+    // Now test rewriteScene cancel preservation as well
+    await whatIf.write(projectId, branch.id)
+    const writtenRow = await db.subsections.get(targetScene.subsectionId)
+    expect(writtenRow.content).toContain('ALT BRANCH REWRITE')
+
+    nextWriteWhatIfError = cancelErr
+    await expect(whatIf.rewriteScene(projectId, branch.id, targetScene.subsectionId)).rejects.toBe(
+      cancelErr
+    )
+
+    // Original written prose MUST NOT be blanked or overwritten on cancel!
+    expect((await db.subsections.get(targetScene.subsectionId)).content).toBe(writtenRow.content)
+  })
+
+  it('mounts WhatIfBranchView through manual fork -> edit -> merge -> undo rollback with plan === null and zero crash', async () => {
+    const { projectId, mainBranchId, chapter5SceneIds } = await seedFiveChapterNovel()
+    const projectStore = useProjectStore()
+    projectStore.currentProjectId = projectId
+    const whatIf = useWhatIfBranch()
+
+    // 1. Fork manually (no AI plan) and manually edit Chapter 5 Scene 1 on the branch
+    const branch = await whatIf.fork(
+      projectId,
+      mainBranchId,
+      chapter5SceneIds[0],
+      'Manual branch UI test'
+    )
+    const branchSubs = await db.subsections.where({ projectId, branchId: branch.id }).toArray()
+    const copyS1 = branchSubs.find((s: any) => s.sourceSubsectionId === chapter5SceneIds[0])!
+    await db.subsections.update(copyS1.id, {
+      content: '<p>Hand-edited guest branch prose for Scene 1.</p>'
+    })
+
+    // 2. Mount WhatIfBranchView directly (plan === null, status === 'forked')
+    const wrapper = mount(WhatIfBranchView, {
+      props: { branchId: branch.id },
+      global: { stubs: { BaseIcon: { template: '<i />' } } }
+    })
+    try {
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-test="compare-rows"]').exists()).toBe(true)
+        expect(wrapper.findAll('[data-test="compare-rows"] li')).toHaveLength(1)
+        expect(wrapper.find('[data-test="merge"]').exists()).toBe(true)
+      })
+
+      // 3. Click Merge -> MUST NOT throw TypeError on null plan and MUST expose rollback button!
+      await wrapper.find('[data-test="merge"]').trigger('click')
+      await vi.waitFor(async () => {
+        expect((await db.branches.get(branch.id)).whatIf.status).toBe('merged')
+        expect(wrapper.find('[data-test="rollback-merge"]').exists()).toBe(true)
+      })
+      await flushPromises()
+
+      expect((await db.subsections.get(chapter5SceneIds[0])).content).toBe(
+        '<p>Hand-edited guest branch prose for Scene 1.</p>'
+      )
+      expect((await db.branches.get(branch.id)).whatIf.plan).toBeUndefined()
+
+      // 4. Click Undo merge & restore original scenes -> restores original prose & status cleanly
+      await wrapper.find('[data-test="rollback-merge"]').trigger('click')
+      await vi.waitFor(async () => {
+        expect((await db.branches.get(branch.id)).whatIf.status).toBe('forked')
+        expect(wrapper.findAll('[data-test="compare-rows"] li')).toHaveLength(1)
+      })
+      await flushPromises()
+
+      expect((await db.subsections.get(chapter5SceneIds[0])).content).toContain(
+        'Original main prose for Chapter 5 Scene 1'
+      )
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('aborts planPerScene immediately on NimiConnectionRequiredError without looping prompts or saving a bogus planned status, and sparkStore/useNetworkSuggestions suppress red errors on cancel', async () => {
+    const { projectId, mainBranchId, chapter5SceneIds } = await seedFiveChapterNovel()
+    const whatIf = useWhatIfBranch()
+    const branch = await whatIf.fork(
+      projectId,
+      mainBranchId,
+      chapter5SceneIds[0],
+      'Disconnected plan abort test'
+    )
+
+    const cancelErr = new NimiConnectionRequiredError({
+      ok: false,
+      reason: 'signed-out',
+      reasonCode: NIMI_CONNECTION_REQUIRED_REASON_CODE,
+      prompted: true,
+      slotId: 'planning'
+    })
+    aiGenerateJson.mockReset()
+    aiGenerateJson.mockRejectedValue(cancelErr)
+
+    await expect(whatIf.plan(projectId, branch.id)).rejects.toBe(cancelErr)
+
+    // Must stop on the VERY FIRST prompt instead of looping over all remaining scenes!
+    expect(aiGenerateJson).toHaveBeenCalledTimes(1)
+    const afterBranch = await db.branches.get(branch.id)
+    expect(afterBranch.whatIf.status).toBe('forked')
+    expect(afterBranch.whatIf.plan).toBeUndefined()
+    expect(whatIf.state.error).toBe('')
+    expect(whatIf.state.detail).toBe('')
+
+    // Verify sparkStore suppresses red error state on NimiConnectionRequiredError across ALL actions
+    const env = createFakeNimiEnvironment()
+    attachToNimiShell(env.shell)
+    const sparkStore = useSparkStore()
+    await expect(sparkStore.generatePrompt('seed', [])).rejects.toSatisfy(
+      (err: unknown) => err instanceof NimiConnectionRequiredError
+    )
+    expect(sparkStore.error).toBeNull()
+
+    await expect(sparkStore.generateOutlineAction('A secret gate', 'tense', [])).rejects.toSatisfy(
+      (err: unknown) => err instanceof NimiConnectionRequiredError
+    )
+    expect(sparkStore.error).toBeNull()
+
+    await expect(sparkStore.generateContentAction('A secret gate', 'tense', [])).rejects.toSatisfy(
+      (err: unknown) => err instanceof NimiConnectionRequiredError
+    )
+    expect(sparkStore.error).toBeNull()
+
+    await expect(
+      sparkStore.generateContentStreamingAction('A secret gate', 'tense', [])
+    ).rejects.toSatisfy((err: unknown) => err instanceof NimiConnectionRequiredError)
+    expect(sparkStore.error).toBeNull()
+
+    // Verify useNetworkSuggestions suppresses red error state on NimiConnectionRequiredError
+    const projectStore = useProjectStore()
+    projectStore.currentProjectId = projectId
+    const storyBibleStore = useStoryBibleStore()
+    storyBibleStore.characters = [
+      { id: 1, name: 'Kael', role: 'protagonist' },
+      { id: 2, name: 'Lyra', role: 'ally' }
+    ]
+    const network = useNetworkSuggestions()
+    const suggested = await network.generateNetworkWithAI()
+    expect(suggested).toEqual([])
+    expect(network.analysisError.value).toBe('')
   })
 })

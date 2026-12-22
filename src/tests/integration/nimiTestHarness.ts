@@ -1,14 +1,17 @@
 import { vi } from 'vitest'
 import {
+  isNimiSlotReady,
   NIMI_CONNECTION_REQUIRED_REASON_CODE,
   type NimiAppScope,
   type NimiAppSessionSnapshot,
   type NimiRequireRuntimeOptions,
   type NimiRequireRuntimeResult,
+  type NimiScopeChangeReason,
   type NimiShellElement,
   type NimiShellSlotState
 } from '@nimiplatform/app-shell'
 import { sha256Bytes } from '@/services/nimi/managedStorage'
+import { waitForNimiSessionIdle } from '@/services/nimi/nimiSession'
 
 function makeNotFoundError(path: string): Error & { reasonCode: string } {
   const err = new Error(`Storage entry not found: ${path}`) as Error & { reasonCode: string }
@@ -349,9 +352,10 @@ export function createFakeNimiEnvironment(options?: {
   let currentScope: NimiAppScope | null = null
   let currentAbort: AbortController | null = null
   let currentSnapshot: NimiAppSessionSnapshot = {
-    carrier: 'web',
-    accessMode: 'guest-preview',
-    identity: { status: 'signed-out', user: null, viewKey: null },
+    identity: { status: 'signed-out' },
+    runtime: { status: 'disconnected' },
+    busy: 'none',
+    issue: null,
     webView: null,
     pendingRevocation: false
   } as unknown as NimiAppSessionSnapshot
@@ -359,45 +363,60 @@ export function createFakeNimiEnvironment(options?: {
   const defaultSlots: Record<string, NimiShellSlotState> = {
     writing: {
       slotId: 'writing',
+      capabilityContract: 'text.generate',
+      label: 'Prose Writing',
       source: 'local',
       posture: 'local-configured',
+      ready: true,
       modelName: 'qwen3-writer'
     } as unknown as NimiShellSlotState,
     planning: {
       slotId: 'planning',
+      capabilityContract: 'text.generate',
+      label: 'Planning & Structure',
       source: 'local',
       posture: 'local-configured',
+      ready: true,
       modelName: 'qwen3-planner'
     } as unknown as NimiShellSlotState,
     review: {
       slotId: 'review',
+      capabilityContract: 'text.generate',
+      label: 'Consistency & Review',
       source: 'local',
       posture: 'local-configured',
+      ready: true,
       modelName: 'qwen3-reviewer'
     } as unknown as NimiShellSlotState,
     embedding: {
       slotId: 'embedding',
+      capabilityContract: 'text.embed',
+      label: 'Semantic Retrieval',
       source: 'unset',
-      posture: 'not-configured'
+      posture: 'not-configured',
+      ready: false,
+      modelName: ''
     } as unknown as NimiShellSlotState,
     decision: {
       slotId: 'decision',
+      capabilityContract: 'text.decide',
+      label: 'Option Probability Judge',
       source: 'unset',
-      posture: 'not-configured'
+      posture: 'not-configured',
+      ready: false,
+      modelName: ''
     } as unknown as NimiShellSlotState,
     ...(options?.slots || {})
   }
+
+  const READY_POSTURES = new Set(['local-configured', 'cloud-configured', 'external-configured'])
 
   const requireRuntimeSpy = vi.fn(
     async (reqOpts?: NimiRequireRuntimeOptions): Promise<NimiRequireRuntimeResult> => {
       if (currentScope && !currentScope.signal.aborted) {
         if (reqOpts?.slotId) {
           const st = defaultSlots[reqOpts.slotId]
-          if (
-            st &&
-            (st.source === 'unset' ||
-              !['local-configured', 'cloud-configured', 'external-configured'].includes(st.posture))
-          ) {
+          if (st && !isNimiSlotReady(st)) {
             return {
               ok: false,
               reason: st.source === 'unset' ? 'slot-unconfigured' : 'slot-blocked',
@@ -419,6 +438,13 @@ export function createFakeNimiEnvironment(options?: {
     }
   )
 
+  const refreshSlotSpy = vi.fn(async (slotId: string) => {
+    const st = defaultSlots[slotId]
+    if (st && currentScope && !currentScope.signal.aborted && READY_POSTURES.has(st.posture)) {
+      defaultSlots[slotId] = Object.freeze({ ...st, ready: true })
+    }
+  })
+
   const openCenterSpy = vi.fn()
 
   const shell = Object.assign(et, {
@@ -426,6 +452,7 @@ export function createFakeNimiEnvironment(options?: {
     listSlotStates: () => Object.values(defaultSlots),
     getSlotState: (slotId: string) => defaultSlots[slotId] ?? null,
     requireRuntime: requireRuntimeSpy,
+    refreshSlot: refreshSlotSpy,
     openCenter: openCenterSpy,
     setSlotState(slotId: string, state: NimiShellSlotState) {
       defaultSlots[slotId] = state
@@ -452,6 +479,7 @@ export function createFakeNimiEnvironment(options?: {
     for (let i = 0; i < rounds; i++) {
       await new Promise((r) => setTimeout(r, 10))
     }
+    await waitForNimiSessionIdle()
   }
 
   async function connectAccount(override?: {
@@ -459,54 +487,165 @@ export function createFakeNimiEnvironment(options?: {
     displayName?: string
     handle?: string
     viewKey?: string
+    scopeViewKey?: string
+    identityViewKey?: string
+    webViewKey?: string
+    emitScopeChange?: boolean
     runtimeOverride?: FakeRuntimeBackend
   }) {
     if (override?.accountId) currentAccountId = override.accountId
     if (override?.displayName) currentDisplayName = override.displayName
     if (override?.handle) currentHandle = override.handle
     const activeRuntime = override?.runtimeOverride ?? runtime
-    const viewKey = override?.viewKey ?? `vk-${currentAccountId}`
+    const baseKey = override?.viewKey ?? `vk-${currentAccountId}`
+    const scopeViewKey = override?.scopeViewKey ?? baseKey
+    const identityViewKey = override?.identityViewKey ?? baseKey
+    const webViewKey = override?.webViewKey ?? baseKey
     currentAbort = new AbortController()
-    currentScope = activeRuntime.createScope({ viewKey, abortController: currentAbort })
+    currentScope = activeRuntime.createScope({
+      viewKey: scopeViewKey,
+      abortController: currentAbort
+    })
+    for (const [id, slot] of Object.entries(defaultSlots)) {
+      if (READY_POSTURES.has(slot.posture) && !slot.ready) {
+        defaultSlots[id] = Object.freeze({ ...slot, ready: true })
+      }
+    }
     currentSnapshot = {
-      carrier: 'web',
-      accessMode: 'guest-preview',
       identity: {
         status: 'signed-in',
-        viewKey,
+        viewKey: identityViewKey,
+        signal: currentAbort.signal,
         user: {
           accountId: currentAccountId,
           displayName: currentDisplayName,
           handle: currentHandle
         }
       },
-      webView: { viewKey, status: 'connected' },
+      runtime: { status: 'connected', scope: currentScope },
+      busy: 'none',
+      issue: null,
+      webView: { viewKey: webViewKey, scope: currentScope },
       pendingRevocation: false
     } as unknown as NimiAppSessionSnapshot
-    et.dispatchEvent(
-      new CustomEvent('nimi:scope-change', {
-        detail: { scope: currentScope, viewKey }
-      })
-    )
+    if (override?.emitScopeChange !== false) {
+      et.dispatchEvent(
+        new CustomEvent('nimi:scope-change', {
+          detail: {
+            scope: currentScope,
+            viewKey: webViewKey,
+            retained: false,
+            reason: 'connected' satisfies NimiScopeChangeReason
+          }
+        })
+      )
+      et.dispatchEvent(
+        new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } })
+      )
+    }
     await flushMicrotasks()
     return currentScope
   }
 
+  async function emitReady() {
+    et.dispatchEvent(
+      new CustomEvent('nimi:ready', {
+        detail: { shell, snapshot: currentSnapshot }
+      })
+    )
+    await flushMicrotasks()
+  }
+
   async function triggerRetainedTransientDisconnect() {
-    const viewKey = currentScope?.viewKey ?? `vk-${currentAccountId}`
+    const viewKey =
+      currentSnapshot?.webView?.viewKey ?? currentScope?.viewKey ?? `vk-${currentAccountId}`
     currentAbort?.abort(new Error('transient disconnect'))
     currentScope = null
+    // Real <nimi-shell>@0.27 keeps editable slot postures but sets ready: false on retained disconnect!
+    for (const [id, slot] of Object.entries(defaultSlots)) {
+      if (slot.ready) {
+        defaultSlots[id] = Object.freeze({ ...slot, ready: false })
+      }
+    }
     // Real <nimi-shell> keeps identity signed-in & webView non-null during retained disconnect!
     currentSnapshot = {
       ...currentSnapshot,
-      webView: { viewKey, status: 'disconnected' },
+      runtime: { status: 'disconnected' },
+      webView: { viewKey, scope: null },
       pendingRevocation: false
     } as unknown as NimiAppSessionSnapshot
     et.dispatchEvent(
       new CustomEvent('nimi:disconnected', { detail: { manual: false, retained: true } })
     )
-    // Followed immediately by nimi:scope-change({ scope: null, viewKey })!
-    et.dispatchEvent(new CustomEvent('nimi:scope-change', { detail: { scope: null, viewKey } }))
+    // Followed immediately by nimi:scope-change({ scope: null, viewKey, retained: true, reason: 'transient-disconnect' })!
+    et.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: null,
+          viewKey,
+          retained: true,
+          reason: 'transient-disconnect' satisfies NimiScopeChangeReason
+        }
+      })
+    )
+    et.dispatchEvent(
+      new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } })
+    )
+    await flushMicrotasks()
+  }
+
+  async function manualDisconnect() {
+    const viewKey =
+      currentSnapshot?.webView?.viewKey ?? currentScope?.viewKey ?? `vk-${currentAccountId}`
+    currentAbort?.abort(new Error('manual disconnect'))
+    currentScope = null
+    currentSnapshot = {
+      ...currentSnapshot,
+      runtime: { status: 'disconnected', reason: 'manual-disconnect' },
+      webView: { viewKey, scope: null },
+      pendingRevocation: false
+    } as unknown as NimiAppSessionSnapshot
+    et.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: null,
+          viewKey,
+          retained: false,
+          reason: 'manual-disconnect' satisfies NimiScopeChangeReason
+        }
+      })
+    )
+    et.dispatchEvent(
+      new CustomEvent('nimi:disconnected', { detail: { manual: true, retained: false } })
+    )
+    et.dispatchEvent(
+      new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } })
+    )
+    await flushMicrotasks()
+  }
+
+  async function triggerCrossAccountViewKeyChange(nextViewKey: string) {
+    currentAbort?.abort(new Error('session changed'))
+    currentScope = null
+    currentSnapshot = {
+      ...currentSnapshot,
+      runtime: { status: 'disconnected' },
+      webView: { viewKey: nextViewKey, scope: null },
+      pendingRevocation: false
+    } as unknown as NimiAppSessionSnapshot
+    et.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: null,
+          viewKey: nextViewKey,
+          retained: false,
+          reason: 'session-changed' satisfies NimiScopeChangeReason
+        }
+      })
+    )
+    et.dispatchEvent(
+      new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } })
+    )
     await flushMicrotasks()
   }
 
@@ -514,9 +653,10 @@ export function createFakeNimiEnvironment(options?: {
     currentAbort?.abort(new Error('signed out'))
     currentScope = null
     currentSnapshot = {
-      carrier: 'web',
-      accessMode: 'guest-preview',
-      identity: { status: 'signed-out', user: null, viewKey: null },
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected', reason: 'signed-out' },
+      busy: 'none',
+      issue: null,
       webView: null,
       pendingRevocation: false
     } as unknown as NimiAppSessionSnapshot
@@ -524,7 +664,34 @@ export function createFakeNimiEnvironment(options?: {
       new CustomEvent('nimi:disconnected', { detail: { manual: true, retained: false } })
     )
     et.dispatchEvent(
-      new CustomEvent('nimi:scope-change', { detail: { scope: null, viewKey: null } })
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: null,
+          viewKey: null,
+          retained: false,
+          reason: 'signed-out' satisfies NimiScopeChangeReason
+        }
+      })
+    )
+    et.dispatchEvent(
+      new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } })
+    )
+    await flushMicrotasks()
+  }
+
+  async function explicitSignOutStateOnly() {
+    currentAbort?.abort(new Error('signed out'))
+    currentScope = null
+    currentSnapshot = {
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected', reason: 'signed-out' },
+      busy: 'none',
+      issue: null,
+      webView: null,
+      pendingRevocation: false
+    } as unknown as NimiAppSessionSnapshot
+    et.dispatchEvent(
+      new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } })
     )
     await flushMicrotasks()
   }
@@ -534,12 +701,23 @@ export function createFakeNimiEnvironment(options?: {
     currentScope = null
     currentSnapshot = {
       ...currentSnapshot,
+      runtime: { status: 'disconnected' },
       webView: null,
       pendingRevocation: true
     } as unknown as NimiAppSessionSnapshot
     et.dispatchEvent(new CustomEvent('nimi:revoked', { detail: { reasonCode } }))
     et.dispatchEvent(
-      new CustomEvent('nimi:scope-change', { detail: { scope: null, viewKey: null } })
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: null,
+          viewKey: null,
+          retained: false,
+          reason: 'revoked' satisfies NimiScopeChangeReason
+        }
+      })
+    )
+    et.dispatchEvent(
+      new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } })
     )
     await flushMicrotasks()
   }
@@ -548,10 +726,15 @@ export function createFakeNimiEnvironment(options?: {
     shell,
     runtime,
     requireRuntimeSpy,
+    refreshSlotSpy,
     openCenterSpy,
     connectAccount,
+    emitReady,
     triggerRetainedTransientDisconnect,
+    manualDisconnect,
+    triggerCrossAccountViewKeyChange,
     signOut,
+    explicitSignOutStateOnly,
     revoke,
     flushMicrotasks
   }

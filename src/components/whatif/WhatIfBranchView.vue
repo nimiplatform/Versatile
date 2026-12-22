@@ -45,7 +45,8 @@ const OUTCOME = {
   kept: 'kept, consistent',
   repaired: 'kept, repaired',
   'needs review': 'kept, needs review',
-  dropped: 'dropped'
+  dropped: 'dropped',
+  edited: 'edited manually'
 }
 
 const status = computed(() => branch.value?.whatIf?.status)
@@ -65,9 +66,12 @@ async function load() {
   // (DataCloneError), which is how a saved plan once failed to appear.
   plan.value = found?.whatIf?.plan ? JSON.parse(JSON.stringify(found.whatIf.plan)) : null
   branch.value = found
-  if (status.value === 'written' || status.value === 'merged') {
+  if (found) {
     rows.value = await w.compare(projectId.value, props.branchId)
     chosen.value = rows.value.filter((r) => r.action !== 'drop').map((r) => r.sourceId)
+  } else {
+    rows.value = []
+    chosen.value = []
   }
 }
 watch(() => props.branchId, load, { immediate: true })
@@ -173,9 +177,9 @@ const text = (html) => stripHtmlBlock(html || '')
 
     <!-- 1. Plan -->
     <BaseSection
-      v-if="!plan"
+      v-if="!plan && status !== 'merged'"
       title="Plan"
-      description="Versatile reads the story up to the change and decides, for every later scene, whether the change reaches it. You can change every decision before anything is written."
+      description="Open this branch to edit scenes manually and compare/merge them offline, or let Nimi AI read the story and plan which later scenes the change reaches."
     >
       <div class="flex justify-end">
         <BaseButton
@@ -192,7 +196,7 @@ const text = (html) => stripHtmlBlock(html || '')
       </div>
     </BaseSection>
 
-    <template v-else>
+    <template v-else-if="plan">
       <BaseSection
         title="The change"
         description="Stated as a fact. The writer treats it as true, and kept scenes are checked against it."
@@ -329,89 +333,104 @@ const text = (html) => stripHtmlBlock(html || '')
           </BaseButton>
         </div>
       </BaseSection>
-
-      <!-- 3. Compare and merge -->
-      <BaseSection
-        v-if="status === 'written' || status === 'merged'"
-        title="Compare and merge"
-        :description="
-          status === 'merged'
-            ? 'Merged. The scenes it replaced are in each scene\'s history, and can be restored from there.'
-            : 'Tick the scenes to bring into the book. Each one it replaces is saved to that scene\'s history first.'
-        "
-      >
-        <p v-if="!rows.length" class="font-ui text-xs text-text-hint">Nothing changed.</p>
-        <ul class="divide-y divide-border-subtle" data-test="compare-rows">
-          <li v-for="r in rows" :key="r.branchId" class="py-2">
-            <BaseCheckbox
-              v-model="chosen"
-              :value="r.sourceId"
-              :disabled="status === 'merged'"
-              :label="`${r.sceneNumber}. ${r.title}`"
-              :description="
-                r.action === 'drop' ? 'Removed from the book if merged' : OUTCOME[r.outcome] || ''
-              "
-            />
-            <details class="mt-1 ml-6">
-              <summary class="cursor-pointer font-ui text-xs text-text-hint">
-                Before and after
-              </summary>
-              <div class="mt-1 grid gap-2 sm:grid-cols-2">
-                <p
-                  class="max-h-48 overflow-auto font-manuscript text-xs text-text-hint whitespace-pre-line leading-5"
-                >
-                  {{ text(r.before) || '—' }}
-                </p>
-                <p
-                  class="max-h-48 overflow-auto font-manuscript text-xs text-text-secondary whitespace-pre-line leading-5"
-                >
-                  {{ r.action === 'drop' ? '(dropped)' : text(r.after) }}
-                </p>
-              </div>
-            </details>
-          </li>
-        </ul>
-        <div v-if="status === 'written'" class="mt-3 flex flex-wrap justify-end gap-2">
-          <BaseButton
-            variant="ghost"
-            size="md"
-            icon="scan-search"
-            :disabled="state.busy"
-            data-test="recheck"
-            title="Check every scene after the change against it again, e.g. after editing"
-            @click="recheck"
-          >
-            Check again
-          </BaseButton>
-          <BaseButton
-            variant="primary"
-            size="md"
-            icon="git-merge"
-            :loading="state.busy"
-            :disabled="state.busy || !chosen.length"
-            data-test="merge"
-            @click="merge"
-          >
-            Bring {{ chosen.length }} scene{{ chosen.length === 1 ? '' : 's' }} into the book
-          </BaseButton>
-        </div>
-        <div
-          v-else-if="status === 'merged' && branch?.whatIf?.lastMerge"
-          class="mt-3 flex justify-end"
-        >
-          <BaseButton
-            variant="secondary"
-            size="md"
-            icon="undo-2"
-            :loading="state.busy"
-            :disabled="state.busy"
-            data-test="rollback-merge"
-            @click="rollbackMerge"
-          >
-            Undo merge &amp; restore original scenes
-          </BaseButton>
-        </div>
-      </BaseSection>
     </template>
+
+    <!-- 3. Compare and merge (available for both manual guest edits and AI-written branches) -->
+    <BaseSection
+      v-if="status === 'written' || status === 'merged' || rows.length > 0"
+      title="Compare and merge"
+      :description="
+        status === 'merged'
+          ? 'Merged. The scenes it replaced are in each scene\'s history, and can be restored from there.'
+          : 'Tick the scenes to bring into the book. Each one it replaces is saved to that scene\'s history first.'
+      "
+    >
+      <p v-if="!rows.length && status !== 'merged'" class="font-ui text-xs text-text-hint">
+        Nothing changed.
+      </p>
+      <p
+        v-else-if="!rows.length && status === 'merged' && branch?.whatIf?.lastMerge"
+        class="font-ui text-xs text-text-hint"
+      >
+        {{ branch.whatIf.lastMerge.entries.length }} merged scene{{
+          branch.whatIf.lastMerge.entries.length === 1 ? '' : 's'
+        }}
+        can be restored below.
+      </p>
+      <ul class="divide-y divide-border-subtle" data-test="compare-rows">
+        <li v-for="r in rows" :key="r.branchId" class="py-2">
+          <BaseCheckbox
+            v-model="chosen"
+            :value="r.sourceId"
+            :disabled="status === 'merged'"
+            :label="`${r.sceneNumber}. ${r.title}`"
+            :description="
+              r.action === 'drop' ? 'Removed from the book if merged' : OUTCOME[r.outcome] || ''
+            "
+          />
+          <details class="mt-1 ml-6">
+            <summary class="cursor-pointer font-ui text-xs text-text-hint">
+              Before and after
+            </summary>
+            <div class="mt-1 grid gap-2 sm:grid-cols-2">
+              <p
+                class="max-h-48 overflow-auto font-manuscript text-xs text-text-hint whitespace-pre-line leading-5"
+              >
+                {{ text(r.before) || '—' }}
+              </p>
+              <p
+                class="max-h-48 overflow-auto font-manuscript text-xs text-text-secondary whitespace-pre-line leading-5"
+              >
+                {{ r.action === 'drop' ? '(dropped)' : text(r.after) }}
+              </p>
+            </div>
+          </details>
+        </li>
+      </ul>
+      <div
+        v-if="status !== 'merged' && rows.length > 0"
+        class="mt-3 flex flex-wrap justify-end gap-2"
+      >
+        <BaseButton
+          v-if="status === 'written'"
+          variant="ghost"
+          size="md"
+          icon="scan-search"
+          :disabled="state.busy"
+          data-test="recheck"
+          title="Check every scene after the change against it again, e.g. after editing"
+          @click="recheck"
+        >
+          Check again
+        </BaseButton>
+        <BaseButton
+          variant="primary"
+          size="md"
+          icon="git-merge"
+          :loading="state.busy"
+          :disabled="state.busy || !chosen.length"
+          data-test="merge"
+          @click="merge"
+        >
+          Bring {{ chosen.length }} scene{{ chosen.length === 1 ? '' : 's' }} into the book
+        </BaseButton>
+      </div>
+      <div
+        v-else-if="status === 'merged' && branch?.whatIf?.lastMerge"
+        class="mt-3 flex justify-end"
+      >
+        <BaseButton
+          variant="secondary"
+          size="md"
+          icon="undo-2"
+          :loading="state.busy"
+          :disabled="state.busy"
+          data-test="rollback-merge"
+          @click="rollbackMerge"
+        >
+          Undo merge &amp; restore original scenes
+        </BaseButton>
+      </div>
+    </BaseSection>
   </div>
 </template>

@@ -12,6 +12,7 @@ import {
   generateTraitSuggestions
 } from '../../composables/useOllama'
 import { useAsyncError } from '../../composables/useAsyncError'
+import { isNimiConnectionRequiredError } from '../../services/nimi/nimiSession'
 
 import { useManuscriptContext } from '../../composables/useManuscriptContext'
 import { useStoryDocuments } from '../../composables/useStoryDocuments'
@@ -145,10 +146,15 @@ async function handleSuggestTraits(type) {
     const suggestions = await generateTraitSuggestions(type, entityData, existing, context)
     traitSuggestions.value = suggestions
     if (!suggestions.length) {
-      addToast('No trait suggestions available. Ensure Ollama is running.', 'warning')
+      addToast(
+        'No trait suggestions available. Connect Nimi PC and check your AI slot in Nimi Center.',
+        'warning'
+      )
     }
-  } catch {
-    addToast('Failed to generate trait suggestions.', 'error')
+  } catch (err) {
+    if (!isNimiConnectionRequiredError(err)) {
+      addToast('Failed to generate trait suggestions.', 'error')
+    }
   } finally {
     isSuggestingTraits.value = false
   }

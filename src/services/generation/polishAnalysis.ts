@@ -1,6 +1,7 @@
 import { aiGenerate } from '../../composables/useAiService'
 import { FEATURES } from '../../config/ai'
 import { sanitizeJsonResponse } from '../ai/aiHelpers'
+import { isNimiConnectionRequiredError } from '../nimi/nimiSession'
 
 interface PolishIssue {
   type: string
@@ -71,6 +72,9 @@ If no issues are found, return: { "issues": [], "overallNote": "..." }`
     }
     return parsed
   } catch (error: any) {
+    if (isNimiConnectionRequiredError(error)) {
+      throw error
+    }
     if (error.message === 'Invalid JSON') {
       throw new Error('Model returned malformed JSON. The response could not be parsed.')
     }

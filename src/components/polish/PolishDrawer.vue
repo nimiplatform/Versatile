@@ -2,9 +2,12 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { usePolishStore } from '../../stores/polishStore'
 import { useProjectStore } from '../../stores/projectStore'
-import { useSettingsStore } from '../../stores/settingsStore'
 import { useCompactConversation } from '../../composables/useOllama'
-import { PROVIDER_LABELS, FEATURES } from '../../config/ai'
+import {
+  nimiSessionState,
+  getSlotState,
+  isNimiConnectionRequiredError
+} from '../../services/nimi/nimiSession'
 import PolishAnalysisArea from './PolishAnalysisArea.vue'
 import PolishLensBar from './PolishLensBar.vue'
 import BaseIcon from '../shared/BaseIcon.vue'
@@ -13,13 +16,13 @@ import SnippetsDrawer from './SnippetsDrawer.vue'
 
 const polishStore = usePolishStore()
 const projectStore = useProjectStore()
-const settingsStore = useSettingsStore()
 
 const polishModelLabel = computed(() => {
-  const provider = settingsStore.resolveFeatureProvider(FEATURES.POLISH)
-  const model = settingsStore.resolveFeatureModel(FEATURES.POLISH)
-  const label = PROVIDER_LABELS[provider] || provider
-  return model ? `${label} · ${model}` : label
+  if (!nimiSessionState.connected) {
+    return 'Nimi Center · review'
+  }
+  const slot = getSlotState('review')
+  return slot?.modelName ? `Nimi · ${slot.modelName}` : 'Nimi Runtime · review'
 })
 
 const expanded = ref(false)
@@ -78,15 +81,19 @@ async function analyzeNow() {
       'user',
       `Analyze paragraph ${polishStore.selectedParagraphIndex} (${polishStore.selectedParagraphText.slice(0, 80)}...)`
     )
-    await polishStore.analyzeNow(
-      polishStore.selectedParagraphText,
-      polishStore.selectedParagraphIndex,
-      projectStore.currentProjectId
-    )
-    const pendingCount = polishStore.annotations.filter(
-      (a) => a.paragraphIndex === polishStore.selectedParagraphIndex && a.status === 'pending'
-    ).length
-    addTurn(compactCallId, 'assistant', `Analysis complete: ${pendingCount} issues found`)
+    try {
+      await polishStore.analyzeNow(
+        polishStore.selectedParagraphText,
+        polishStore.selectedParagraphIndex,
+        projectStore.currentProjectId
+      )
+      const pendingCount = polishStore.annotations.filter(
+        (a) => a.paragraphIndex === polishStore.selectedParagraphIndex && a.status === 'pending'
+      ).length
+      addTurn(compactCallId, 'assistant', `Analysis complete: ${pendingCount} issues found`)
+    } catch (err) {
+      if (!isNimiConnectionRequiredError(err)) throw err
+    }
   }
 }
 

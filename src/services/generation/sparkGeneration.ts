@@ -1,6 +1,7 @@
 import { aiGenerate, aiStream } from '../../composables/useAiService'
 import { FEATURES } from '../../config/ai'
 import { sanitizeJsonResponse } from '../ai/aiHelpers'
+import { isNimiConnectionRequiredError } from '../nimi/nimiSession'
 
 export interface SparkBlueprint {
   title: string
@@ -148,6 +149,9 @@ Tone: ${tone}${projectContext}${contextInstruction}`
 
     return parsed
   } catch (error: any) {
+    if (isNimiConnectionRequiredError(error)) {
+      throw error
+    }
     if (error.message === 'Invalid JSON') {
       throw new Error('Model returned malformed JSON. The response could not be parsed.')
     }
@@ -198,6 +202,9 @@ Scene idea: ${idea}${projectContext}${contextInstruction}`
     })
     return { text: response, error: null }
   } catch (error: any) {
+    if (isNimiConnectionRequiredError(error)) {
+      throw error
+    }
     const isApiError = error.message?.includes('Ollama error') || error.message?.includes('Model')
     throw new Error(
       isApiError
@@ -246,6 +253,9 @@ Scene idea: ${idea}${projectContext}${contextInstruction}`
     })
     return { text: response, error: null }
   } catch (error: any) {
+    if (isNimiConnectionRequiredError(error)) {
+      throw error
+    }
     const isApiError = error.message?.includes('Ollama error') || error.message?.includes('Model')
     throw new Error(
       isApiError
