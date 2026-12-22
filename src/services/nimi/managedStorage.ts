@@ -2,6 +2,7 @@ import type { NimiAppScope } from '@nimiplatform/app-shell'
 import {
   db,
   table,
+  getActiveDbName,
   setUncommittedLocalChanges,
   type VersatileDB,
   type VersatileTable
@@ -979,11 +980,19 @@ export async function commitBookToRuntime(
     expectedSha256Override?: string | null
     bundleOverride?: ProjectBundle
     minRevision?: number
+    isStale?: () => boolean
   } = {}
 ): Promise<{ bookUid: string; manifestSha256: string; revision: number }> {
+  const isStale = () => scope.signal.aborted || Boolean(options.isStale?.())
+  if (isStale()) {
+    throw new DOMException('Session became stale before Runtime commit.', 'AbortError')
+  }
   const bundle = options.bundleOverride ?? (await captureProjectBundle(projectId))
   if (!bundle) {
     throw new Error(`Project ${String(projectId)} not found for Runtime commit.`)
+  }
+  if (isStale()) {
+    throw new DOMException('Session became stale before Runtime upload.', 'AbortError')
   }
 
   const assets = scope.client.storage.assets
@@ -1025,7 +1034,14 @@ export async function commitBookToRuntime(
   const knowledgeChunks = chunkKnowledgeTables(bundle.knowledge)
   const knowledgeRefs: BlobRef[] = []
   for (const chunk of knowledgeChunks) {
+    if (isStale()) {
+      throw new DOMException('Session became stale during blob upload.', 'AbortError')
+    }
     knowledgeRefs.push(await uploadContentBlob(assets, bookUid, 'know', chunk))
+  }
+
+  if (isStale()) {
+    throw new DOMException('Session became stale before manifest publication.', 'AbortError')
   }
 
   const expectedSha256 =
@@ -1112,11 +1128,18 @@ export async function commitBookToRuntime(
     throw err
   }
 
+  if (isStale()) {
+    throw new DOMException('Session became stale after manifest write.', 'AbortError')
+  }
+
   manifestShaByBook.set(bookUid, writtenManifest.sha256)
   manifestRevisionByBook.set(bookUid, nextRevision)
 
   // 3. Update compact catalog index in `scope.client.storage` (bounded JSON <= 256 KiB).
   const catalog = await readLibraryCatalog(scope)
+  if (isStale()) {
+    throw new DOMException('Session became stale before catalog update.', 'AbortError')
+  }
   const entry: LibraryCatalogEntry = {
     bookUid,
     name: String(bundle.project.name || 'Untitled'),
@@ -1151,12 +1174,53 @@ export async function commitBookToRuntime(
 
 /**
  * Hydrate the active account-isolated working replica from Nimi Runtime managed storage + assets.
+ * Reads remote catalog + books into memory FIRST and re-verifies staleness & target DB identity
+ * before clearing or writing IndexedDB so a slow hydration from Account A can NEVER backfill
+ * into Account B's working DB or `versatile-guest` after account switch/sign-out/revocation.
  */
 export async function hydrateLibraryFromRuntime(
-  scope: NimiAppScope
-): Promise<{ bookCount: number; bookUids: string[] }> {
-  resetManagedStorageTracking()
+  scope: NimiAppScope,
+  options: {
+    expectedDbName?: string
+    isStale?: () => boolean
+  } = {}
+): Promise<{ bookCount: number; bookUids: string[]; aborted?: boolean }> {
+  const isStale = () =>
+    scope.signal.aborted ||
+    Boolean(options.isStale?.()) ||
+    (options.expectedDbName !== undefined && getActiveDbName() !== options.expectedDbName)
+
+  if (isStale()) {
+    return { bookCount: 0, bookUids: [], aborted: true }
+  }
+
   const catalog = await readLibraryCatalog(scope)
+  if (isStale()) {
+    return { bookCount: 0, bookUids: [], aborted: true }
+  }
+
+  const loadedBooks: Array<{
+    bookUid: string
+    manifest: BookManifestV1
+    manifestSha256: string
+    bundle: ProjectBundle
+  }> = []
+  for (const entry of catalog.books) {
+    if (isStale()) {
+      return { bookCount: 0, bookUids: [], aborted: true }
+    }
+    const book = await readBookFromRuntime(scope, entry.bookUid)
+    if (isStale()) {
+      return { bookCount: 0, bookUids: [], aborted: true }
+    }
+    loadedBooks.push({ bookUid: entry.bookUid, ...book })
+  }
+
+  if (isStale()) {
+    return { bookCount: 0, bookUids: [], aborted: true }
+  }
+
+  resetManagedStorageTracking()
 
   // Clear local working replica tables before populating authoritative Runtime state
   await db.transaction('rw', db.tables, async () => {
@@ -1167,19 +1231,27 @@ export async function hydrateLibraryFromRuntime(
   })
 
   const loadedUids: string[] = []
-  for (const entry of catalog.books) {
-    const { manifest, manifestSha256, bundle } = await readBookFromRuntime(scope, entry.bookUid)
+  for (const { bookUid, manifest, manifestSha256, bundle } of loadedBooks) {
+    if (isStale()) {
+      return { bookCount: loadedUids.length, bookUids: loadedUids, aborted: true }
+    }
     await applyProjectBundleToLocalDb(bundle, { preserveIds: true })
-    manifestShaByBook.set(entry.bookUid, manifestSha256)
-    manifestRevisionByBook.set(entry.bookUid, manifest.revision)
+    if (isStale()) {
+      return { bookCount: loadedUids.length, bookUids: loadedUids, aborted: true }
+    }
+    manifestShaByBook.set(bookUid, manifestSha256)
+    manifestRevisionByBook.set(bookUid, manifest.revision)
     // Mark blobs already present in Runtime as known to avoid redundant uploads
     uploadedBlobPaths.add(manifest.blobs.structure.path)
     for (const s of manifest.blobs.scenes) uploadedBlobPaths.add(s.path)
     for (const sn of manifest.blobs.snapshots) uploadedBlobPaths.add(sn.path)
     for (const k of manifest.blobs.knowledge) uploadedBlobPaths.add(k.path)
-    loadedUids.push(entry.bookUid)
+    loadedUids.push(bookUid)
   }
 
+  if (isStale()) {
+    return { bookCount: loadedUids.length, bookUids: loadedUids, aborted: true }
+  }
   setUncommittedLocalChanges(false)
   return { bookCount: loadedUids.length, bookUids: loadedUids }
 }
@@ -1188,17 +1260,28 @@ export async function hydrateLibraryFromRuntime(
  * Commit all projects in the active working DB to Runtime managed storage.
  */
 export async function commitAllProjectsToRuntime(
-  scope: NimiAppScope
-): Promise<{ committed: number; conflicts: BookConflictRecord[] }> {
+  scope: NimiAppScope,
+  options: { isStale?: () => boolean } = {}
+): Promise<{ committed: number; conflicts: BookConflictRecord[]; aborted?: boolean }> {
+  const isStale = () => scope.signal.aborted || Boolean(options.isStale?.())
+  if (isStale()) {
+    return { committed: 0, conflicts: [], aborted: true }
+  }
   const projects = await db.projects.toArray()
   let committed = 0
   const conflicts: BookConflictRecord[] = []
 
   for (const project of projects) {
+    if (isStale()) {
+      return { committed, conflicts, aborted: true }
+    }
     try {
-      await commitBookToRuntime(scope, project.id)
+      await commitBookToRuntime(scope, project.id, { isStale })
       committed++
     } catch (err) {
+      if (isStale()) {
+        return { committed, conflicts, aborted: true }
+      }
       if (isManifestConflictError(err)) {
         conflicts.push(err.conflict)
       } else {
@@ -1207,7 +1290,7 @@ export async function commitAllProjectsToRuntime(
     }
   }
 
-  if (conflicts.length === 0) {
+  if (conflicts.length === 0 && !isStale()) {
     setUncommittedLocalChanges(false)
   }
 
@@ -1240,12 +1323,22 @@ export async function removeBookFromRuntime(scope: NimiAppScope, bookUid: string
  */
 export async function resolveConflictReloadRemote(
   scope: NimiAppScope,
-  bookUid: string
+  bookUid: string,
+  options: { isStale?: () => boolean } = {}
 ): Promise<string | number> {
+  const isStale = () => scope.signal.aborted || Boolean(options.isStale?.())
+  if (isStale()) {
+    throw new DOMException('Session became stale before remote conflict reload.', 'AbortError')
+  }
   const { manifest, manifestSha256, bundle } = await readBookFromRuntime(scope, bookUid)
+  if (isStale()) {
+    throw new DOMException('Session became stale before applying remote book.', 'AbortError')
+  }
   const projectId = await applyProjectBundleToLocalDb(bundle, { preserveIds: true })
-  manifestShaByBook.set(bookUid, manifestSha256)
-  manifestRevisionByBook.set(bookUid, manifest.revision)
+  if (!isStale()) {
+    manifestShaByBook.set(bookUid, manifestSha256)
+    manifestRevisionByBook.set(bookUid, manifest.revision)
+  }
   return projectId
 }
 
@@ -1254,12 +1347,14 @@ export async function resolveConflictReloadRemote(
  */
 export async function resolveConflictKeepLocal(
   scope: NimiAppScope,
-  conflict: BookConflictRecord
+  conflict: BookConflictRecord,
+  options: { isStale?: () => boolean } = {}
 ): Promise<{ bookUid: string; manifestSha256: string; revision: number }> {
   return commitBookToRuntime(scope, conflict.projectId, {
     expectedSha256Override: conflict.remoteSha256,
     bundleOverride: conflict.localBundle,
-    minRevision: (conflict.remoteManifest?.revision ?? 0) + 1
+    minRevision: (conflict.remoteManifest?.revision ?? 0) + 1,
+    isStale: options.isStale
   })
 }
 
@@ -1269,13 +1364,18 @@ export async function resolveConflictKeepLocal(
  */
 export async function resolveConflictKeepBoth(
   scope: NimiAppScope,
-  conflict: BookConflictRecord
+  conflict: BookConflictRecord,
+  options: { isStale?: () => boolean } = {}
 ): Promise<{
   remoteProjectId: string | number
   copyProjectId: string | number
   copyBookUid: string
 }> {
-  const remoteProjectId = await resolveConflictReloadRemote(scope, conflict.bookUid)
+  const isStale = () => scope.signal.aborted || Boolean(options.isStale?.())
+  const remoteProjectId = await resolveConflictReloadRemote(scope, conflict.bookUid, { isStale })
+  if (isStale()) {
+    throw new DOMException('Session became stale during keep-both resolution.', 'AbortError')
+  }
 
   const copyBookUid = normalizeBookUid()
   const copyName = `${String(conflict.localBundle.project.name || 'Untitled')} (本地冲突副本)`
@@ -1283,7 +1383,10 @@ export async function resolveConflictKeepBoth(
     name: copyName,
     bookUid: copyBookUid
   })
-  await commitBookToRuntime(scope, copyProjectId)
+  if (isStale()) {
+    throw new DOMException('Session became stale before committing conflict copy.', 'AbortError')
+  }
+  await commitBookToRuntime(scope, copyProjectId, { isStale })
 
   return { remoteProjectId, copyProjectId, copyBookUid }
 }

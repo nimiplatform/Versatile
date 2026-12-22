@@ -144,8 +144,19 @@ let inFlightAbortController: AbortController | null = null
 let activePurgePromise: Promise<void> | null = null
 let activeAuthPromise: Promise<void> | null = null
 let purgeGeneration = 0
+let sessionGeneration = 0
+const projectDirtyRevision = new Map<string, number>()
 let scopeListenersCleanup: (() => void) | null = null
 const dataChangeListeners = new Set<() => void>()
+
+function isSessionStale(capturedGen: number, scope: NimiAppScope): boolean {
+  return (
+    sessionGeneration !== capturedGen ||
+    activeScope !== scope ||
+    scope.signal.aborted ||
+    Boolean(attachedShell?.snapshot?.revoked)
+  )
+}
 
 /**
  * Session-scoped AbortSignal shared by in-flight AI turns/embeddings.
@@ -220,10 +231,12 @@ function refreshShellSlots(shell: NimiShellElement | null): void {
 }
 
 export function getActiveNimiScope(): NimiAppScope | null {
-  if (activeScope && !activeScope.signal.aborted) return activeScope
   const shell = attachedShell ?? getNimiShell()
-  if (shell?.scope && !shell.scope.signal.aborted) {
-    activeScope = shell.scope
+  if (shell?.snapshot?.revoked) return null
+  if (activeScope && !activeScope.signal.aborted) return activeScope
+  const viewScope = shell?.snapshot?.view?.scope ?? null
+  if (viewScope && !viewScope.signal.aborted) {
+    activeScope = viewScope
     return activeScope
   }
   return null
@@ -275,7 +288,9 @@ export async function requireRuntimeScope(options: {
   }
   let result
   if (attachedShell && attachedShell.ready && typeof attachedShell.requireRuntime === 'function') {
-    const currentScope = attachedShell.scope
+    const currentScope = attachedShell.snapshot?.revoked
+      ? null
+      : (attachedShell.snapshot?.view?.scope ?? null)
     if (
       options.slotId &&
       currentScope?.features?.modelSettings &&
@@ -283,11 +298,14 @@ export async function requireRuntimeScope(options: {
       typeof attachedShell.refreshSlot === 'function'
     ) {
       await attachedShell.refreshSlot(options.slotId, options.signal)
-      if (currentScope.signal.aborted || attachedShell.scope !== currentScope) {
+      const postRefreshScope = attachedShell.snapshot?.revoked
+        ? null
+        : (attachedShell.snapshot?.view?.scope ?? null)
+      if (currentScope.signal.aborted || postRefreshScope !== currentScope) {
         throw new NimiConnectionRequiredError(
           {
             ok: false,
-            reason: 'disconnected',
+            reason: attachedShell.snapshot?.revoked ? 'revoked' : 'disconnected',
             reasonCode: NIMI_CONNECTION_REQUIRED_REASON_CODE,
             prompted: false,
             slotId: options.slotId
@@ -305,6 +323,18 @@ export async function requireRuntimeScope(options: {
   }
   if (isNimiConnectionRequiredResult(result)) {
     throw new NimiConnectionRequiredError(result, options.feature)
+  }
+  if (attachedShell?.snapshot?.revoked) {
+    throw new NimiConnectionRequiredError(
+      {
+        ok: false,
+        reason: 'revoked',
+        reasonCode: NIMI_CONNECTION_REQUIRED_REASON_CODE,
+        prompted: false,
+        slotId: options.slotId
+      },
+      options.feature
+    )
   }
   activeScope = result.scope
   return result.scope
@@ -448,6 +478,7 @@ async function runAuthenticatedScope(
   // Commit tracked scope/account/viewKey synchronously before awaiting async cleanup so
   // the synchronous `nimi:state-change` emitted right after `nimi:scope-change` never
   // races as a stale cross-account teardown.
+  const capturedGen = ++sessionGeneration
   activeScope = scope
   activeAccountKey = nextAccountKey
   activeViewKey = nextViewKey
@@ -465,10 +496,12 @@ async function runAuthenticatedScope(
   if (accountChanged) {
     abortInFlightSessionWork('Account switched')
     resetManagedStorageTracking()
+    projectDirtyRevision.clear()
     await clearInMemoryAppStores()
     if (previousAccountDb) {
       await purgeAccountWorkingDatabase(previousAccountDb)
     }
+    if (isSessionStale(capturedGen, scope)) return
     nimiSessionState.pendingDirtyProjectIds = []
     nimiSessionState.activeConflicts = []
     nimiSessionState.guestImportPrompt.visible = false
@@ -476,6 +509,7 @@ async function runAuthenticatedScope(
   }
 
   const hash = await hashAccountKey(nextAccountKey)
+  if (isSessionStale(capturedGen, scope)) return
   const targetDbName = accountDbName(hash)
   activeAccountDb = targetDbName
 
@@ -486,9 +520,11 @@ async function runAuthenticatedScope(
     if (nimiSessionState.pendingDirtyProjectIds.length > 0) {
       nimiSessionState.syncState = 'dirty'
       await syncAllDirtyProjectsToRuntime().catch((err) => {
+        if (isSessionStale(capturedGen, scope)) return
         nimiSessionState.syncState = isManifestConflictError(err) ? 'conflict' : 'error'
         nimiSessionState.syncError = err instanceof Error ? err.message : String(err)
       })
+      if (isSessionStale(capturedGen, scope)) return
     } else {
       nimiSessionState.syncState = 'synced'
     }
@@ -505,15 +541,22 @@ async function runAuthenticatedScope(
       purgePrevious: accountChanged,
       backedByRuntime: true
     })
-    await hydrateLibraryFromRuntime(scope)
+    if (isSessionStale(capturedGen, scope)) return
+    const hydrated = await hydrateLibraryFromRuntime(scope, {
+      expectedDbName: targetDbName,
+      isStale: () => isSessionStale(capturedGen, scope)
+    })
+    if (hydrated.aborted || isSessionStale(capturedGen, scope)) return
     nimiSessionState.syncState = 'synced'
     nimiSessionState.lastSyncedAt = new Date().toISOString()
     nimiSessionState.pendingDirtyProjectIds = []
     nimiSessionState.activeConflicts = []
+    projectDirtyRevision.clear()
 
     // Check isolated guest DB once per account connection: NEVER silently merge!
     if (!guestPromptHandledForAccount.has(nextAccountKey)) {
       const guestInfo = await inspectGuestDatabase()
+      if (isSessionStale(capturedGen, scope)) return
       if (guestInfo.count > 0) {
         nimiSessionState.guestImportPrompt = {
           visible: true,
@@ -527,10 +570,12 @@ async function runAuthenticatedScope(
       }
     }
   } catch (err) {
+    if (isSessionStale(capturedGen, scope)) return
     nimiSessionState.syncState = 'error'
     nimiSessionState.syncError = err instanceof Error ? err.message : String(err)
   }
 
+  if (isSessionStale(capturedGen, scope)) return
   notifyLibraryChanged()
 }
 
@@ -560,6 +605,7 @@ export async function purgePrivateSessionAndReturnToGuest(reason?: string): Prom
   }
 
   activePurgePromise = (async () => {
+    const capturedSessionGen = ++sessionGeneration
     abortInFlightSessionWork(reason || 'Session ended')
     activeScope = null
 
@@ -567,14 +613,17 @@ export async function purgePrivateSessionAndReturnToGuest(reason?: string): Prom
     activeAccountKey = null
     activeViewKey = null
     activeAccountDb = null
+    projectDirtyRevision.clear()
     resetManagedStorageTracking()
 
     await clearInMemoryAppStores()
+    if (sessionGeneration !== capturedSessionGen) return
     if (previousDb) {
       await purgeAccountWorkingDatabase(previousDb)
     } else {
       await switchActiveDatabase(GUEST_DB_NAME, { purgePrevious: true, backedByRuntime: false })
     }
+    if (sessionGeneration !== capturedSessionGen) return
 
     nimiSessionState.mode = 'guest'
     nimiSessionState.connected = false
@@ -629,6 +678,7 @@ export function markProjectDirty(projectId: string | number | null | undefined):
     nimiSessionState.syncState = 'guest-local'
     return
   }
+  projectDirtyRevision.set(key, (projectDirtyRevision.get(key) ?? 0) + 1)
   if (!nimiSessionState.pendingDirtyProjectIds.includes(key)) {
     nimiSessionState.pendingDirtyProjectIds.push(key)
   }
@@ -671,14 +721,24 @@ export async function syncProjectToRuntime(
     }
   }
 
+  const capturedGen = sessionGeneration
+  const key = String(projectId)
+  const capturedDirtyRev = projectDirtyRevision.get(key) ?? 0
   nimiSessionState.syncState = 'saving'
   nimiSessionState.syncError = null
   try {
-    await commitBookToRuntime(scope, projectId)
-    const key = String(projectId)
-    nimiSessionState.pendingDirtyProjectIds = nimiSessionState.pendingDirtyProjectIds.filter(
-      (id) => id !== key
-    )
+    await commitBookToRuntime(scope, projectId, {
+      isStale: () => isSessionStale(capturedGen, scope)
+    })
+    if (isSessionStale(capturedGen, scope)) {
+      return { synced: false }
+    }
+    const newerLocalEditArrived = (projectDirtyRevision.get(key) ?? 0) > capturedDirtyRev
+    if (!newerLocalEditArrived) {
+      nimiSessionState.pendingDirtyProjectIds = nimiSessionState.pendingDirtyProjectIds.filter(
+        (id) => id !== key
+      )
+    }
     nimiSessionState.activeConflicts = nimiSessionState.activeConflicts.filter(
       (c) => String(c.projectId) !== key
     )
@@ -690,8 +750,11 @@ export async function syncProjectToRuntime(
       nimiSessionState.syncState = 'dirty'
     }
     nimiSessionState.lastSyncedAt = new Date().toISOString()
-    return { synced: true }
+    return { synced: !newerLocalEditArrived }
   } catch (err) {
+    if (isSessionStale(capturedGen, scope)) {
+      return { synced: false }
+    }
     if (isManifestConflictError(err)) {
       const conflict = err.conflict
       const existingIdx = nimiSessionState.activeConflicts.findIndex(
@@ -737,14 +800,29 @@ export async function syncAllDirtyProjectsToRuntime(
     }
   }
 
+  const capturedGen = sessionGeneration
+  const dirtyRevsBefore = new Map(projectDirtyRevision)
   nimiSessionState.syncState = 'saving'
   nimiSessionState.syncError = null
   try {
-    const result = await commitAllProjectsToRuntime(scope)
+    const result = await commitAllProjectsToRuntime(scope, {
+      isStale: () => isSessionStale(capturedGen, scope)
+    })
+    if (result.aborted || isSessionStale(capturedGen, scope)) {
+      return { committed: 0, conflicts: [] }
+    }
+    const stillDirty = nimiSessionState.pendingDirtyProjectIds.filter(
+      (id) => (projectDirtyRevision.get(id) ?? 0) > (dirtyRevsBefore.get(id) ?? 0)
+    )
     nimiSessionState.activeConflicts = result.conflicts
     if (result.conflicts.length > 0) {
       nimiSessionState.syncState = 'conflict'
       nimiSessionState.syncError = `检测到 ${result.conflicts.length} 本书存在并发修改冲突，已保留双方版本。`
+    } else if (stillDirty.length > 0) {
+      nimiSessionState.pendingDirtyProjectIds = stillDirty
+      setUncommittedLocalChanges(true)
+      nimiSessionState.syncState = 'dirty'
+      nimiSessionState.lastSyncedAt = new Date().toISOString()
     } else {
       nimiSessionState.pendingDirtyProjectIds = []
       setUncommittedLocalChanges(false)
@@ -753,6 +831,9 @@ export async function syncAllDirtyProjectsToRuntime(
     }
     return result
   } catch (err) {
+    if (isSessionStale(capturedGen, scope)) {
+      return { committed: 0, conflicts: [] }
+    }
     nimiSessionState.syncState = nimiSessionState.connected ? 'error' : 'disconnected'
     nimiSessionState.syncError = err instanceof Error ? err.message : String(err)
     throw err
@@ -770,6 +851,7 @@ export async function acceptGuestDraftImport(): Promise<{ importedCount: number 
     throw new Error('请先连接到 Nimi PC 后再导入本地访客草稿。')
   }
 
+  const capturedGen = sessionGeneration
   nimiSessionState.guestImportPrompt.busy = true
   nimiSessionState.guestImportPrompt.error = null
   const importedProjectIds: Array<string | number> = []
@@ -790,11 +872,24 @@ export async function acceptGuestDraftImport(): Promise<{ importedCount: number 
       guestDb.close()
     }
 
+    if (isSessionStale(capturedGen, scope)) {
+      throw new DOMException('Session changed before importing guest drafts.', 'AbortError')
+    }
+
     for (const bundle of guestBundles) {
+      if (isSessionStale(capturedGen, scope)) {
+        throw new DOMException('Session changed during guest draft import.', 'AbortError')
+      }
       const newProjectId = await importBundleAsNewProject(bundle)
       importedProjectIds.push(newProjectId)
       // Commit durably to Runtime before clearing guest DB — throws on failure without touching guest DB!
-      await commitBookToRuntime(scope, newProjectId)
+      await commitBookToRuntime(scope, newProjectId, {
+        isStale: () => isSessionStale(capturedGen, scope)
+      })
+    }
+
+    if (isSessionStale(capturedGen, scope)) {
+      throw new DOMException('Session changed before finalizing guest draft import.', 'AbortError')
     }
 
     // Only clear guest DB after ALL imported books are durably committed to Nimi Runtime.
@@ -808,14 +903,18 @@ export async function acceptGuestDraftImport(): Promise<{ importedCount: number 
     notifyLibraryChanged()
     return { importedCount: importedProjectIds.length }
   } catch (err) {
-    // Roll back any partially imported local projects completely so nothing half-imports
-    for (const pid of importedProjectIds) {
-      await deleteLocalProjectBundle(pid).catch(() => {})
+    // Roll back any partially imported local projects ONLY in the same account session!
+    if (sessionGeneration === capturedGen) {
+      for (const pid of importedProjectIds) {
+        await deleteLocalProjectBundle(pid).catch(() => {})
+      }
+      nimiSessionState.guestImportPrompt.error = err instanceof Error ? err.message : String(err)
     }
-    nimiSessionState.guestImportPrompt.error = err instanceof Error ? err.message : String(err)
     throw err
   } finally {
-    nimiSessionState.guestImportPrompt.busy = false
+    if (sessionGeneration === capturedGen) {
+      nimiSessionState.guestImportPrompt.busy = false
+    }
   }
 }
 
@@ -846,16 +945,20 @@ export async function resolveBookConflict(
 ): Promise<void> {
   const scope = getActiveNimiScope()
   if (!scope) throw new Error('需要先连接 Nimi PC 才能处理同步冲突。')
+  const capturedGen = sessionGeneration
   const conflict = nimiSessionState.activeConflicts.find((c) => c.bookUid === bookUid)
   if (!conflict) return
+  const staleOpts = { isStale: () => isSessionStale(capturedGen, scope) }
 
   if (strategy === 'reload-remote') {
-    await resolveConflictReloadRemote(scope, bookUid)
+    await resolveConflictReloadRemote(scope, bookUid, staleOpts)
   } else if (strategy === 'keep-local') {
-    await resolveConflictKeepLocal(scope, conflict)
+    await resolveConflictKeepLocal(scope, conflict, staleOpts)
   } else {
-    await resolveConflictKeepBoth(scope, conflict)
+    await resolveConflictKeepBoth(scope, conflict, staleOpts)
   }
+
+  if (isSessionStale(capturedGen, scope)) return
 
   nimiSessionState.activeConflicts = nimiSessionState.activeConflicts.filter(
     (c) => c.bookUid !== bookUid
@@ -885,10 +988,11 @@ export function attachToNimiShell(shell: NimiShellElement): () => void {
 
   const syncSnapshot = (snapshot: NimiAppSessionSnapshot) => {
     if (snapshot.revoked) {
+      const revokedReason = snapshot.issue?.reasonCode || 'revoked'
       if (activeAccountKey !== null || nimiSessionState.mode === 'nimi') {
-        void purgePrivateSessionAndReturnToGuest('revoked')
+        void purgePrivateSessionAndReturnToGuest(revokedReason)
       } else {
-        nimiSessionState.revokedReason ??= 'revoked'
+        nimiSessionState.revokedReason ??= revokedReason
       }
       return
     }
@@ -897,6 +1001,16 @@ export function attachToNimiShell(shell: NimiShellElement): () => void {
       clearRevocationState()
       if (nimiSessionState.mode === 'nimi' || activeAccountKey !== null) {
         void purgePrivateSessionAndReturnToGuest('signed-out')
+      }
+      return
+    }
+
+    if (
+      snapshot.runtime?.status === 'disconnected' &&
+      snapshot.runtime.reason === 'manual-disconnect'
+    ) {
+      if (nimiSessionState.mode === 'nimi' || activeAccountKey !== null || activeViewKey !== null) {
+        void purgePrivateSessionAndReturnToGuest('manual-disconnect')
       }
       return
     }
@@ -1050,9 +1164,16 @@ export function attachToNimiShell(shell: NimiShellElement): () => void {
   // Register working-replica rebuild callback so Runtime re-hydrates automatically if a clean replica was corrupted
   onWorkingReplicaRebuilt(async () => {
     const scope = getActiveNimiScope()
+    const capturedGen = sessionGeneration
+    const expectedDbName = activeAccountDb ?? undefined
     if (scope && nimiSessionState.mode === 'nimi') {
-      await hydrateLibraryFromRuntime(scope)
-      notifyLibraryChanged()
+      const hydrated = await hydrateLibraryFromRuntime(scope, {
+        expectedDbName,
+        isStale: () => isSessionStale(capturedGen, scope)
+      })
+      if (!hydrated.aborted && !isSessionStale(capturedGen, scope)) {
+        notifyLibraryChanged()
+      }
     }
   })
 
@@ -1122,6 +1243,8 @@ export function __resetNimiSessionForTest(): void {
   activePurgePromise = null
   activeAuthPromise = null
   purgeGeneration = 0
+  sessionGeneration = 0
+  projectDirtyRevision.clear()
   resetManagedStorageTracking()
   nimiSessionState.shellReady = false
   nimiSessionState.mode = 'guest'

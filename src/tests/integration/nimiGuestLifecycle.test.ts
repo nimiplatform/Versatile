@@ -20,6 +20,7 @@ import {
   acceptGuestDraftImport,
   discardGuestDraftImport,
   markProjectDirty,
+  syncProjectToRuntime,
   syncAllDirtyProjectsToRuntime,
   purgePrivateSessionAndReturnToGuest,
   isNimiConnectionRequiredError,
@@ -595,5 +596,114 @@ describe('Nimi Guest-Preview UX, requireNimiRuntime gating & account lifecycle i
     await revokePurgePromise
     expect(nimiSessionState.mode).toBe('guest')
     expect(nimiSessionState.revokedReason).toBeNull()
+  })
+
+  it('prevents stale-session hydration backfill on account switch/revocation and preserves dirty flag when newer local edits arrive mid-sync', async () => {
+    const runtimeA = createFakeRuntimeBackend()
+    const runtimeB = createFakeRuntimeBackend()
+
+    // Seed Account A remote storage with a confidential book
+    const seedScopeA = runtimeA.createScope({ viewKey: 'vk-seed-a' })
+    await createSampleBook('Account A Confidential Book', '<p>Top secret A prose.</p>')
+    const seeded = await db.projects.toArray()
+    await commitBookToRuntime(seedScopeA, seeded[0].id)
+    await clearGuestDatabase()
+
+    // Delay Account A's scope storage.assets.read so we can switch to Account B mid-hydration!
+    let releaseSlowAssetRead!: () => void
+    let slowReadEntered!: () => void
+    const slowReadStarted = new Promise<void>((resolve) => {
+      slowReadEntered = resolve
+    })
+    const origCreateScopeA = runtimeA.createScope
+    runtimeA.createScope = (opts) => {
+      const scope = origCreateScopeA(opts)
+      const origRead = scope.client.storage.assets.read
+      vi.spyOn(scope.client.storage.assets, 'read').mockImplementation(async (input) => {
+        slowReadEntered()
+        await new Promise<void>((resolve) => {
+          releaseSlowAssetRead = resolve
+        })
+        return origRead(input)
+      })
+      return scope
+    }
+
+    const env = createFakeNimiEnvironment({
+      accountId: 'acct-slow-A',
+      displayName: 'Slow Author A',
+      runtime: runtimeA
+    })
+    attachToNimiShell(env.shell)
+
+    // 1. Start connecting Account A (do NOT await flushMicrotasks yet because read is paused!)
+    const connectAPromise = env.connectAccount({
+      accountId: 'acct-slow-A',
+      displayName: 'Slow Author A',
+      stableViewKey: 'web-A-1',
+      scopeViewKey: 'connection-1',
+      runtimeOverride: runtimeA
+    })
+    await slowReadStarted
+
+    // 2. While Account A is mid-hydration, switch to Account B!
+    const connectBPromise = env.connectAccount({
+      accountId: 'acct-fast-B',
+      displayName: 'Fast Author B',
+      handle: 'fast-b',
+      stableViewKey: 'web-B-1',
+      scopeViewKey: 'connection-2',
+      runtimeOverride: runtimeB
+    })
+    // Release Account A's delayed read AFTER Account B has initiated switch!
+    releaseSlowAssetRead()
+    await Promise.all([connectAPromise, connectBPromise])
+
+    // Account B MUST be active with ZERO leaked books from Account A!
+    expect(nimiSessionState.accountKey).toBe('acct-fast-B')
+    expect(nimiSessionState.mode).toBe('nimi')
+    expect(await db.projects.toArray()).toEqual([])
+
+    // 3. Delayed sync receipt vs newer local edit in Account B
+    const { projectId: projB } = await createSampleBook(
+      'Account B Active Novel',
+      '<p>Initial B draft.</p>'
+    )
+    markProjectDirty(projB)
+    const activeScopeB = env.shell.snapshot.view!.scope!
+    const origWriteB = activeScopeB.client.storage.assets.write
+    let releaseManifestWriteB!: () => void
+    let manifestWriteEnteredB!: () => void
+    const manifestWriteStartedB = new Promise<void>((resolve) => {
+      manifestWriteEnteredB = resolve
+    })
+    const writeSpyB = vi
+      .spyOn(activeScopeB.client.storage.assets, 'write')
+      .mockImplementation(async (input) => {
+        if (input.relativePath.endsWith('/manifest.json')) {
+          manifestWriteEnteredB()
+          await new Promise<void>((resolve) => {
+            releaseManifestWriteB = resolve
+          })
+        }
+        return origWriteB(input)
+      })
+
+    const firstSync = syncProjectToRuntime(projB)
+    await manifestWriteStartedB
+    // Author makes a newer local edit while first sync is still awaiting remote manifest confirmation!
+    markProjectDirty(projB)
+    releaseManifestWriteB()
+    const firstResult = await firstSync
+    expect(firstResult.synced).toBe(false)
+    expect(nimiSessionState.pendingDirtyProjectIds).toContain(String(projB))
+    expect(nimiSessionState.syncState).toBe('dirty')
+
+    // Restore write and flush cleanly
+    writeSpyB.mockRestore()
+    const secondResult = await syncProjectToRuntime(projB)
+    expect(secondResult.synced).toBe(true)
+    expect(nimiSessionState.pendingDirtyProjectIds).toEqual([])
+    expect(nimiSessionState.syncState).toBe('synced')
   })
 })
