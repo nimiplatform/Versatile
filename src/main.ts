@@ -5,6 +5,11 @@ import router from './router'
 import { ready } from './services/db-core'
 import { bootstrapGuardrails } from './guardrails/bootstrap'
 import '@fontsource-variable/geist'
+import '@fontsource/ibm-plex-mono/latin-400.css'
+import '@fontsource/ibm-plex-mono/latin-500.css'
+import '@fontsource/crimson-pro/latin-400.css'
+import '@fontsource/crimson-pro/latin-400-italic.css'
+import '@fontsource/crimson-pro/latin-600.css'
 import './style.css'
 
 const app = createApp(App)
