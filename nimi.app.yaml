@@ -17,6 +17,7 @@ access_mode: guest-preview
 public_slug: versatile
 routing_mode: spa
 metadata:
+  support_url: https://github.com/nimiplatform/nimi/issues
   icon: assets/icon.png
 app_access:
   - runtime.consume

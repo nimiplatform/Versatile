@@ -1,3 +1,9 @@
+> **Independent Nimi adaptation** of [yosrikhiari/Versatile](https://github.com/yosrikhiari/Versatile)
+>
+> Nimi maintains this unofficial fork. No upstream endorsement is implied. [Report issues with this version to Nimi](https://github.com/nimiplatform/nimi/issues).
+>
+> Upstream maintainers are welcome to take over the integration. We honor requests to remove it even when the license allows continued use. [Adaptation policy](https://github.com/nimiplatform/nimi/blob/main/OPEN_SOURCE_ADAPTATIONS.md) · [ecosystem@nimi.ai](mailto:ecosystem@nimi.ai)
+
 # Versatile — Fiction Writing Assistant
 
 > **Nimi Dual-Carrier Adaptation**: Adapted from upstream [yosrikhiari/Versatile](https://github.com/yosrikhiari/Versatile) (MIT License, baseline commit `409bdc91b6ce86441f280181bafe7175c1b3aad5`) for Nimi Desktop (`managed-web`) and Hosted Web (`web`) carriers with `guest-preview` access mode, Nimi Runtime managed storage (`scope.client.storage` + `scope.client.assets`), and Nimi Runtime AI slots. The standalone .NET collaboration server is excluded from Nimi delivery. See `NIMI_APP.md` / `NIMI_APP.zh.md` for user-facing guidance.
